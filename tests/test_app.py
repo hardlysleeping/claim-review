@@ -23,6 +23,19 @@ import form  # noqa: E402
 from server import AppConfig, make_server  # noqa: E402
 
 
+def ssn_by_page(pdf_bytes):
+    pages = []
+    with mu.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page in doc:
+            digits = [
+                w.field_value
+                for w in page.widgets()
+                if isinstance(w.field_value, str) and len(w.field_value) == 1 and w.field_value.isdigit()
+            ]
+            pages.append("".join(digits))
+    return pages
+
+
 def sample_jpeg(width=200, height=100):
     doc = mu.open()
     page = doc.new_page(width=width, height=height)
@@ -203,6 +216,7 @@ class AITests(unittest.TestCase):
             self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
             self.assertEqual(payload["provider"], {"zdr": True, "data_collection": "deny"})
             self.assertEqual(request.call_args.args[1], "sk-or-test")
+            self.assertNotIn('"id": "Social Security number"', payload["messages"][1]["content"][0]["text"])
         # Without the ZDR acknowledgment, no request is made.
         with mock.patch.object(ai, "_request_json") as request:
             with self.assertRaises(ai.AIError):
@@ -267,9 +281,11 @@ class AITests(unittest.TestCase):
         self.assertEqual(data["Text45"]["note"], "handwritten")
         self.assertIs(data["Text45"]["verified"], False)
         self.assertEqual(data["19.1.e Check Box"]["old"], "Part-time")
-        self.assertEqual(data["Social Security number"]["old"], "123456789")
-        self.assertEqual(len(result["applied"]), 3)
-        self.assertEqual(len(result["skipped"]), 2)
+        self.assertNotIn("Social Security number", data)
+        self.assertEqual(len(result["applied"]), 2)
+        self.assertEqual(len(result["skipped"]), 3)
+        reasons = {item["id"]: item["reason"] for item in result["skipped"]}
+        self.assertEqual(reasons["Social Security number"], "Handled locally; never sent to AI")
         # Existing old answers stay unless overwrite is requested.
         data["Text45"]["old"] = "Earlier Co"
         result = ai.apply_extraction(form.fields, data, form.PAGE_KEYS[3], {"Text45": {"value": "Example Co"}})
@@ -291,6 +307,32 @@ class AITests(unittest.TestCase):
         blue = pixel(15, 150)
         self.assertGreater(red[0], 200)
         self.assertGreater(blue[2], 200)
+
+    def test_redactions_are_black_before_rotation(self):
+        original = sample_jpeg()
+        rect = [{"x": 0, "y": 0, "w": 0.5, "h": 0.5}]
+        plain = mu.Pixmap(ai._prepare_image(original, 0, rect))
+        def pixel(pix, x, y):
+            idx = (y * pix.width + x) * pix.n
+            return tuple(pix.samples[idx : idx + 3])
+        self.assertEqual((plain.width, plain.height), (200, 100))
+        self.assertLess(sum(pixel(plain, 30, 20)), 40)       # redacted red quadrant -> black
+        self.assertGreater(sum(pixel(plain, 150, 20)), 650)  # white untouched
+        rotated = mu.Pixmap(ai._prepare_image(original, 90, rect))
+        self.assertEqual((rotated.width, rotated.height), (100, 200))
+        self.assertLess(sum(pixel(rotated, 80, 40)), 40)     # redacted region moved to top-right
+        self.assertGreater(sum(pixel(rotated, 20, 40)), 650) # white top-left
+        self.assertGreater(pixel(rotated, 20, 160)[2], 200)  # blue bottom-left
+        self.assertGreater(sum(pixel(rotated, 80, 160)), 650)  # white bottom-right
+
+    def test_ai_prompt_excludes_ssn_fields(self):
+        spec = ai.page_field_spec(form.fields, form.PAGE_KEYS[1])
+        ids = [item["id"] for item in spec]
+        self.assertNotIn("Social Security number", ids)
+        self.assertNotIn("Other SSN 1", ids)
+        self.assertNotIn("Other SSN 2", ids)
+        prompt = ai.build_prompt(1, spec)
+        self.assertNotIn('"id": "Social Security number"', prompt)
 
 
 class PDFTests(unittest.TestCase):
@@ -394,6 +436,8 @@ class AppTests(unittest.TestCase):
         self.assertNotEqual(a.cookie, b.cookie)
         self.assertEqual(state_a["data"], {})
         self.assertEqual(state_b["data"], {})
+        self.assertEqual(state_a["ssn"], "")
+        self.assertIn("Enter your 9-digit", state_a["ssn_error"])
         # Missing CSRF header.
         status, _, _ = a.json("POST", "/save", {"rev": 0, "data": {}}, headers={"X-Review": ""})
         self.assertEqual(status, 403)
@@ -405,12 +449,22 @@ class AppTests(unittest.TestCase):
         self.assertEqual(status, 400)
         status, _, _ = a.json("POST", "/save", {"rev": 0, "data": {"Text5": "not an object"}})
         self.assertEqual(status, 400)
-        # Valid save, stale revision.
-        status, saved, _ = a.json("POST", "/save", {"rev": 0, "data": {"Text5": {"now": "Sample"}}})
+        # SSN cannot be saved inside generic draft data; it lives in its local-only slot.
+        status, _, _ = a.json(
+            "POST", "/save",
+            {"rev": 0, "data": {"Social Security number": {"now": "123456789"}}, "ssn": "123456789"},
+        )
+        self.assertEqual(status, 400)
+        # Valid save with local SSN, stale revision.
+        status, saved, _ = a.json(
+            "POST", "/save", {"rev": 0, "data": {"Text5": {"now": "Sample"}}, "ssn": "123456789"}
+        )
         self.assertEqual(status, 200, saved)
         self.assertEqual(saved["rev"], 1)
         self.assertEqual(saved["errors"], {})
-        status, _, _ = a.json("POST", "/save", {"rev": 0, "data": {"Text5": {"now": "Stale"}}})
+        self.assertEqual(saved["ssn"], "123456789")
+        self.assertEqual(saved["ssn_error"], "")
+        status, _, _ = a.json("POST", "/save", {"rev": 0, "data": {"Text5": {"now": "Stale"}}, "ssn": "123456789"})
         self.assertEqual(status, 409)
         # Page render.
         status, png, _ = a.request("GET", "/page/1?rev=1")
@@ -420,23 +474,103 @@ class AppTests(unittest.TestCase):
         status, pdf_bytes, res = a.request("POST", "/export", {"rev": 1})
         self.assertEqual(status, 200)
         self.assertTrue(pdf_bytes.startswith(b"%PDF"))
-        self.assertEqual(len(PdfReader(io.BytesIO(pdf_bytes)).pages), 12)
+        pdf_reader = PdfReader(io.BytesIO(pdf_bytes))
+        self.assertEqual(len(pdf_reader.pages), 12)
+        self.assertEqual(ssn_by_page(pdf_bytes), ["123456789"] * 12)
         with mu.open(stream=pdf_bytes, filetype="pdf") as doc:
             self.assertIn("Sample", doc[0].get_text())
         status, fax_bytes, res = a.request("POST", "/fax", {"rev": 1})
         self.assertEqual(status, 200)
         self.assertEqual(len(PdfReader(io.BytesIO(fax_bytes)).pages), 11)
+        self.assertEqual(ssn_by_page(fax_bytes), ["123456789"] * 11)
         self.assertIn("fax-draft.pdf", res.getheader("Content-Disposition"))
-        # B's workspace is untouched.
+        # B's workspace is untouched and cannot export without its own SSN.
         status, state_b, _ = b.json("GET", "/state")
         self.assertEqual(status, 200)
         self.assertEqual(state_b["data"], {})
-        status, _, _ = b.request("POST", "/export", {"rev": 0})
-        self.assertEqual(status, 200)
+        self.assertEqual(state_b["ssn"], "")
+        status, err, _ = b.json("POST", "/export", {"rev": 0})
+        self.assertEqual(status, 400)
+        self.assertIn("Social Security number", err["error"])
         # No session -> POST rejected.
         anon = Client(self.port)
         status, _, _ = anon.json("POST", "/save", {"rev": 0, "data": {}})
         self.assertEqual(status, 403)
+
+    def test_ssn_gate_export_and_v02_migration(self):
+        client, state = self.new_client()
+        self.assertEqual(state["ssn"], "")
+        # A draft can be saved without SSN, but export is blocked until 9 digits are entered.
+        status, saved, _ = client.json("POST", "/save", {"rev": 0, "data": {"Text5": {"now": "Sample"}}})
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(saved["ssn"], "")
+        self.assertIn("Enter your 9-digit", saved["ssn_error"])
+        status, err, _ = client.json("POST", "/export", {"rev": 1})
+        self.assertEqual(status, 400)
+        self.assertIn("Social Security number", err["error"])
+        # Invalid characters are refused; a formatted 9-digit SSN is stored as digits.
+        status, err, _ = client.json("POST", "/save", {"rev": 1, "data": {"Text5": {"now": "Sample"}}, "ssn": "12345abc"})
+        self.assertEqual(status, 400)
+        status, saved, _ = client.json("POST", "/save", {"rev": 1, "data": {"Text5": {"now": "Sample"}}, "ssn": "123-45-6789"})
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(saved["ssn"], "123456789")
+        self.assertEqual(saved["ssn_error"], "")
+        status, state, _ = client.json("GET", "/state")
+        self.assertEqual(state["ssn"], "123456789")
+        self.assertNotIn("Social Security number", state["data"])
+        status, pdf_bytes, _ = client.request("POST", "/export", {"rev": 2})
+        self.assertEqual(status, 200)
+        self.assertEqual(ssn_by_page(pdf_bytes), ["123456789"] * 12)
+        # Partial SSN is saved but blocks export.
+        status, saved, _ = client.json("POST", "/save", {"rev": 2, "data": {"Text5": {"now": "Sample"}}, "ssn": "123"})
+        self.assertEqual(status, 200, saved)
+        self.assertIn("9 digits", saved["ssn_error"])
+        status, _, _ = client.request("POST", "/export", {"rev": 3})
+        self.assertEqual(status, 400)
+        # v0.2 drafts carrying SSN in draft data migrate into the local-only slot.
+        old, _ = self.new_client()
+        draft = Path(self.tmp.name, "data", "sessions", old.cookie, "draft.json")
+        draft.write_text(json.dumps({
+            "rev": 7,
+            "data": {
+                "Text5": {"now": "Sample"},
+                "Social Security number": {"old": "111111111", "now": "987654321"},
+            },
+        }))
+        status, state, _ = old.json("GET", "/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["ssn"], "987654321")
+        self.assertNotIn("Social Security number", state["data"])
+        self.assertEqual(state["data"]["Text5"]["now"], "Sample")
+
+    def test_no_ssn_photo_flag_allows_ai_without_redaction(self):
+        client, _ = self.new_client()
+        status, uploaded, _ = client.json(
+            "POST", "/upload?name=page-01.jpg", raw=sample_jpeg(),
+            headers={"Content-Type": "image/jpeg"},
+        )
+        self.assertEqual(status, 200, uploaded)
+        photo_id = uploaded["photo"]["id"]
+        status, saved, _ = client.json("POST", "/save", {"rev": 0, "data": {}, "ssn": "123456789"})
+        self.assertEqual(status, 200, saved)
+        self.configure_ai(client)
+        status, err, _ = client.json(
+            "POST", "/api/ai/extract", {"rev": 1, "photo": photo_id, "page": 1}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("Black out the SSN", err["error"])
+        status, updated, _ = client.json(
+            "POST", "/photos/update", {"id": photo_id, "no_ssn": True}
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertTrue(updated["photos"][0]["no_ssn"])
+        self.mock.extraction = {"Text5": {"value": "Example"}}
+        status, extracted, _ = client.json(
+            "POST", "/api/ai/extract", {"rev": 1, "photo": photo_id, "page": 1}
+        )
+        self.assertEqual(status, 200, extracted)
+        self.assertEqual(extracted["rev"], 2)
+        self.assertEqual(extracted["data"]["Text5"]["old"], "Example")
 
     def test_openrouter_settings_and_models_response_include_zdr(self):
         import server as server_module
@@ -527,75 +661,116 @@ class AppTests(unittest.TestCase):
         self.assertEqual(models["provider"], "local")
         self.assertIsNone(models["zdr"])
         self.assertEqual(self.mock.requests[-1]["auth"], "Bearer secret-test-key")
-        # Extraction: one text answer, one choice, one note-only, one invalid extra.
+        # AI transcription requires the local SSN before any inference request.
+        status, err, _ = client.json("POST", "/api/ai/extract", {"rev": 0, "photo": photo["id"], "page": 3})
+        self.assertEqual(status, 400)
+        self.assertIn("Social Security number", err["error"])
+        status, saved, _ = client.json("POST", "/save", {"rev": 0, "data": {}, "ssn": "123456789"})
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(saved["rev"], 1)
+        # Photos also need an SSN blackout (or an explicit no-SSN mark) before AI.
+        status, err, _ = client.json("POST", "/api/ai/extract", {"rev": 1, "photo": photo["id"], "page": 3})
+        self.assertEqual(status, 400)
+        self.assertIn("Black out the SSN", err["error"])
+        self.assertEqual([r["path"] for r in self.mock.requests if r["path"] == "/v1/chat/completions"], [])
+        redaction = {"x": 0, "y": 0, "w": 0.5, "h": 0.5}
+        status, updated, _ = client.json(
+            "POST", "/photos/update", {"id": photo["id"], "redactions": [redaction]}
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertEqual(updated["photos"][0]["redactions"], [redaction])
+        self.assertFalse(updated["photos"][0]["no_ssn"])
+        # Extraction: one text answer, one choice, one note-only, plus rejected SSN/invalid extras.
         self.mock.extraction = {
             "Text45": {"value": "Example Co", "note": "read from image"},
             "19.1.e Check Box": {"value": "Part-time"},
             "Text46": {"note": "partly illegible"},
+            "Social Security number": {"value": "999-99-9999"},
             "Text 179.1": {"value": "wrong page"},
             "bogus": {"value": "x"},
         }
         status, extracted, _ = client.json(
-            "POST", "/api/ai/extract", {"rev": 0, "photo": photo["id"], "page": 3}
+            "POST", "/api/ai/extract", {"rev": 1, "photo": photo["id"], "page": 3}
         )
         self.assertEqual(status, 200, extracted)
-        self.assertEqual(extracted["rev"], 1)
+        self.assertEqual(extracted["rev"], 2)
         self.assertEqual(extracted["data"]["Text45"]["old"], "Example Co")
         self.assertEqual(extracted["data"]["19.1.e Check Box"]["old"], "Part-time")
         self.assertEqual(extracted["data"]["Text46"]["note"], "partly illegible")
         self.assertNotIn("now", extracted["data"]["Text45"])
+        self.assertNotIn("Social Security number", extracted["data"])
         self.assertEqual(len(extracted["applied"]), 3)
-        self.assertEqual({x["id"] for x in extracted["skipped"]}, {"Text 179.1", "bogus"})
-        # Request shape and prompt contents.
+        self.assertEqual(
+            {x["id"] for x in extracted["skipped"]},
+            {"Social Security number", "Text 179.1", "bogus"},
+        )
+        # Request shape: no SSN field in prompt, no typed SSN, and image redaction baked in.
         req = [r for r in self.mock.requests if r.get("path") == "/v1/chat/completions"][-1]
         self.assertEqual(req["auth"], "Bearer secret-test-key")
         self.assertEqual(req["body"]["model"], "vision-test")
         self.assertEqual(req["body"]["temperature"], 0)
         content = req["body"]["messages"][1]["content"]
-        self.assertIn('"id": "Text45"', content[0]["text"])
-        self.assertNotIn('"id": "Text5"', content[0]["text"])
+        prompt = content[0]["text"]
+        self.assertIn('"id": "Text45"', prompt)
+        self.assertNotIn('"id": "Text5"', prompt)
+        self.assertNotIn('"id": "Social Security number"', prompt)
+        self.assertNotIn("123456789", prompt)
         self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
-        # Without overwrite, existing last-year answers are skipped and rev stays.
-        status, again, _ = client.json("POST", "/api/ai/extract", {"rev": 1, "photo": photo["id"], "page": 3})
+
+        def pixel(pix, x, y):
+            idx = (y * pix.width + x) * pix.n
+            return tuple(pix.samples[idx : idx + 3])
+
+        image = mu.Pixmap(base64.b64decode(content[1]["image_url"]["url"].split(",", 1)[1]))
+        self.assertEqual((image.width, image.height), (200, 100))
+        self.assertLess(sum(pixel(image, 30, 20)), 40)       # red top-left quadrant blacked out
+        self.assertGreater(sum(pixel(image, 150, 20)), 650)  # white region untouched
+        # Without overwrite, existing last-year answers are skipped and rev stays 2.
+        status, again, _ = client.json("POST", "/api/ai/extract", {"rev": 2, "photo": photo["id"], "page": 3})
         self.assertEqual(status, 200, again)
-        self.assertEqual(again["rev"], 1)
+        self.assertEqual(again["rev"], 2)
         self.assertEqual(again["applied"], [])
         reasons = {x["id"]: x["reason"] for x in again["skipped"]}
         self.assertEqual(reasons["Text45"], "Already has a last-year answer")
-        # Rotate metadata and overwrite, proving the server sends rotated image data.
+        # Rotate metadata and overwrite: redaction coordinates move with the image.
         status, updated, _ = client.json("POST", "/photos/update", {"id": photo["id"], "page": 3, "rotate": 90})
         self.assertEqual(status, 200, updated)
         self.assertEqual(updated["photos"][0]["rotate"], 90)
+        self.assertEqual(updated["photos"][0]["redactions"], [redaction])
         status, rotated_extract, _ = client.json(
-            "POST", "/api/ai/extract", {"rev": 1, "photo": photo["id"], "page": 3, "overwrite": True}
+            "POST", "/api/ai/extract", {"rev": 2, "photo": photo["id"], "page": 3, "overwrite": True}
         )
         self.assertEqual(status, 200, rotated_extract)
-        self.assertEqual(rotated_extract["rev"], 2)
+        self.assertEqual(rotated_extract["rev"], 3)
         req = [r for r in self.mock.requests if r.get("path") == "/v1/chat/completions"][-1]
         data_url = req["body"]["messages"][1]["content"][1]["image_url"]["url"]
         pix = mu.Pixmap(base64.b64decode(data_url.split(",", 1)[1]))
-        self.assertLess(pix.width, pix.height)
+        self.assertEqual((pix.width, pix.height), (100, 200))
+        self.assertLess(sum(pixel(pix, 80, 40)), 40)         # blackout moved to top-right
+        self.assertGreater(pixel(pix, 20, 160)[2], 200)      # blue bottom-left intact
         # Dangling linked photo is rejected; valid link accepted then cleared by delete.
-        status, _, _ = client.json("POST", "/save", {"rev": 2, "data": {"Text45": {"old": "Example Co", "photo": "deadbeef" * 3}}})
+        status, _, _ = client.json("POST", "/save", {"rev": 3, "data": {"Text45": {"old": "Example Co", "photo": "deadbeef" * 3}}})
         self.assertEqual(status, 400)
-        status, saved, _ = client.json("POST", "/save", {"rev": 2, "data": {"Text45": {"now": "Example Co", "photo": photo["id"]}}})
+        status, saved, _ = client.json("POST", "/save", {"rev": 3, "data": {"Text45": {"now": "Example Co", "photo": photo["id"]}}})
         self.assertEqual(status, 200, saved)
-        self.assertEqual(saved["rev"], 3)
-        # Export allowed; then delete photo clears link and bumps revision.
+        self.assertEqual(saved["rev"], 4)
+        # Delete photo clears link and bumps revision.
         status, deleted, _ = client.json("POST", "/photos/delete", {"id": photo["id"]})
         self.assertEqual(status, 200, deleted)
         self.assertEqual(deleted["photos"], [])
         self.assertNotIn("photo", deleted["data"]["Text45"])
-        self.assertEqual(deleted["rev"], 4)
+        self.assertEqual(deleted["rev"], 5)
         status, _, _ = client.request("GET", f"/photos/{photo['id']}.jpg")
         self.assertEqual(status, 404)
-        # Reset clears draft + photos, keeps AI settings.
+        # Reset clears draft + photos + SSN, keeps AI settings.
         status, reset, _ = client.json("POST", "/api/reset", {"confirm": "no"})
         self.assertEqual(status, 400)
         status, reset, _ = client.json("POST", "/api/reset", {"confirm": "clear"})
         self.assertEqual(status, 200, reset)
         self.assertEqual(reset["data"], {})
         self.assertEqual(reset["photos"], [])
+        self.assertEqual(reset["ssn"], "")
+        self.assertIn("Social Security number", reset["ssn_error"])
         self.assertTrue(reset["ai"]["settings"]["saved"])
         self.assertEqual(reset["ai"]["settings"]["model"], "vision-test")
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
@@ -38,6 +39,8 @@ MAX_UPLOAD = 20 * 1024 * 1024
 MAX_JSON = 2 * 1024 * 1024
 ALLOWED_ROW_KEYS = {"old", "now", "note", "photo", "verified"}
 MAX_PHOTOS = 40
+SSN_FIELD = "Social Security number"
+MAX_REDACTIONS = 30
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,72 @@ def issues(data: dict) -> dict:
         ):
             errors[k] = "Enter a five-digit ZIP"
     return {k: v for k, v in errors.items() if v}
+
+
+def ssn_error(ssn: str) -> str:
+    if not ssn:
+        return "Enter your 9-digit Social Security number before exporting."
+    if not isinstance(ssn, str) or not re.fullmatch(r"\d{9}", ssn):
+        return "Social Security number must be exactly 9 digits."
+    return ""
+
+
+def effective_data(data: dict, ssn: str) -> dict:
+    """Merge the local SSN into a PDF-only copy; SSN never lives in draft data."""
+    merged = {
+        k: dict(v)
+        for k, v in data.items()
+        if k in fields and k != SSN_FIELD and isinstance(v, dict)
+    }
+    if isinstance(ssn, str) and re.fullmatch(r"\d{9}", ssn):
+        merged[SSN_FIELD] = {"now": ssn}
+    return merged
+
+
+def clean_redactions(raw, strict: bool = True) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        if strict:
+            raise ClientError("Redactions must be a list.")
+        return []
+    if len(raw) > MAX_REDACTIONS:
+        if strict:
+            raise ClientError(f"No more than {MAX_REDACTIONS} blacked-out areas per photo.")
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            if strict:
+                raise ClientError("Each blackout area must be an object.")
+            continue
+        try:
+            x, y, w, h = (float(item[k]) for k in ("x", "y", "w", "h"))
+        except (KeyError, TypeError, ValueError):
+            if strict:
+                raise ClientError("Each blackout area needs numeric x, y, w, h.")
+            continue
+        if (
+            not all(math.isfinite(v) for v in (x, y, w, h))
+            or x < 0
+            or y < 0
+            or w <= 0
+            or h <= 0
+            or x + w > 1.00001
+            or y + h > 1.00001
+        ):
+            if strict:
+                raise ClientError("Blackout areas must stay inside the photo.")
+            continue
+        out.append(
+            {
+                "x": round(x, 5),
+                "y": round(y, 5),
+                "w": round(w, 5),
+                "h": round(h, 5),
+            }
+        )
+    return out
 
 
 def _atomic_write(path: Path, payload) -> None:
@@ -128,11 +197,23 @@ class App:
                 loaded = json.loads(state.read_text("utf-8"))
                 data = loaded.get("data", {}) if isinstance(loaded, dict) else {}
                 rev = loaded.get("rev", 0) if isinstance(loaded, dict) else 0
-                if isinstance(data, dict) and isinstance(rev, int):
-                    return {"rev": rev, "data": data}
+                ssn = loaded.get("ssn", "") if isinstance(loaded, dict) else ""
+                if not isinstance(ssn, str) or not re.fullmatch(r"\d{0,9}", ssn):
+                    ssn = ""
+                if not isinstance(data, dict):
+                    data = {}
+                # Migrate v0.2 drafts: SSN moves out of draft data into its local-only slot.
+                if SSN_FIELD in data:
+                    legacy = data.pop(SSN_FIELD)
+                    if not ssn and isinstance(legacy, dict):
+                        digits = re.sub(r"\D", "", str(legacy.get("now", "")))
+                        if len(digits) == 9:
+                            ssn = digits
+                if isinstance(rev, int):
+                    return {"rev": rev, "data": data, "ssn": ssn}
             except (OSError, json.JSONDecodeError):
                 pass
-        return {"rev": 0, "data": {}}
+        return {"rev": 0, "data": {}, "ssn": ""}
 
     @staticmethod
     def read_photos(sdir: Path) -> list[dict]:
@@ -157,6 +238,8 @@ class App:
                     "rotate": item.get("rotate") if item.get("rotate") in (0, 90, 180, 270) else 0,
                     "name": str(item.get("name", ""))[:160],
                     "created": item.get("created", 0),
+                    "redactions": clean_redactions(item.get("redactions"), strict=False),
+                    "no_ssn": bool(item.get("no_ssn")),
                 }
             )
         return clean
@@ -237,6 +320,8 @@ class App:
         photo_ids = {p["id"] for p in photos}
         clean = {}
         for key, row in raw.items():
+            if key == SSN_FIELD:
+                raise ClientError("Social Security number is handled by the local-only SSN field.")
             if key not in fields:
                 raise ClientError("Unknown field in draft.")
             if not isinstance(row, dict):
@@ -268,11 +353,14 @@ class App:
     def state_payload(self, sdir: Path) -> dict:
         state = self.read_draft(sdir)
         data = state["data"]
+        ssn = state.get("ssn", "")
         photos = self.read_photos(sdir)
         return {
             "rev": state["rev"],
             "data": data,
             "errors": issues(data),
+            "ssn": ssn,
+            "ssn_error": ssn_error(ssn),
             "photos": photos,
             "ai": self.ai_public(sdir),
         }
@@ -475,7 +563,7 @@ def make_handler():
             if match:
                 _, sdir = self._session(create=False)
                 state = self.app.read_draft(sdir)
-                blob, _ = pdf(state["data"])
+                blob, _ = pdf(effective_data(state["data"], state.get("ssn", "")))
                 import pymupdf as mu
 
                 with mu.open(stream=blob, filetype="pdf") as doc:
@@ -529,6 +617,8 @@ def make_handler():
                     "rotate": 0,
                     "name": name,
                     "created": time.time(),
+                    "redactions": [],
+                    "no_ssn": False,
                 }
                 photos.append(item)
                 _atomic_write(sdir / "photos.json", photos)
@@ -545,10 +635,28 @@ def make_handler():
                     raise ClientError("Draft changed elsewhere. Reload before continuing.", 409)
                 photos = self.app.read_photos(sdir)
                 data = self.app.clean_data(body.get("data"), photos)
+                if "ssn" in body:
+                    raw_ssn = body.get("ssn")
+                    if not isinstance(raw_ssn, str):
+                        raise ClientError("Social Security number must be text.", 400)
+                    if re.search(r"[^0-9\s-]", raw_ssn):
+                        raise ClientError("Social Security number must contain only digits.", 400)
+                    ssn = re.sub(r"\D", "", raw_ssn)
+                    if len(ssn) > 9:
+                        raise ClientError("Social Security number must be at most 9 digits.", 400)
+                else:
+                    ssn = state.get("ssn", "")
                 errors = issues(data)
                 new_rev = state["rev"] + 1
-                _atomic_write(sdir / "draft.json", {"rev": new_rev, "data": data})
-            return self.reply({"rev": new_rev, "errors": errors})
+                _atomic_write(sdir / "draft.json", {"rev": new_rev, "data": data, "ssn": ssn})
+            return self.reply(
+                {
+                    "rev": new_rev,
+                    "errors": errors,
+                    "ssn": ssn,
+                    "ssn_error": ssn_error(ssn),
+                }
+            )
 
         def export(self, sdir: Path, fax: bool):
             with self.app._lock(sdir) as lock:
@@ -556,7 +664,10 @@ def make_handler():
                 state = self.app.read_draft(sdir)
                 if issues(state["data"]):
                     raise ClientError("Resolve flagged entries first.", 400)
-                blob, vals = pdf(state["data"], fax=fax)
+                problem = ssn_error(state.get("ssn", ""))
+                if problem:
+                    raise ClientError(problem, 400)
+                blob, vals = pdf(effective_data(state["data"], state.get("ssn", "")), fax=fax)
                 verify(blob, vals)
             filename = "DE1101ID-fax-draft.pdf" if fax else "DE1101ID-editable.pdf"
             return self.reply(
@@ -590,6 +701,12 @@ def make_handler():
                 state = self.app.read_draft(sdir)
                 if state["rev"] != rev:
                     raise ClientError("Draft changed elsewhere. Reload before continuing.", 409)
+                if ssn_error(state.get("ssn", "")):
+                    raise ClientError(
+                        "Enter your 9-digit Social Security number before using AI transcription. "
+                        "It stays local and is never sent to AI.",
+                        400,
+                    )
                 photos = self.app.read_photos(sdir)
                 photo = next((p for p in photos if p["id"] == photo_id), None)
                 if not photo:
@@ -600,6 +717,13 @@ def make_handler():
                 image_bytes = file.read_bytes()
                 chosen_page = page if page is not None else photo["page"]
                 rotation = photo["rotate"]
+                redactions = photo.get("redactions", [])
+                if not redactions and not photo.get("no_ssn"):
+                    raise ClientError(
+                        "Black out the SSN on this photo (or mark that no SSN is visible) "
+                        "before sending it to AI.",
+                        400,
+                    )
                 settings = self.app.read_ai(sdir)
                 if not settings.get("endpoint"):
                     settings = {**settings, "endpoint": self.app.config.ai.default_endpoint}
@@ -611,6 +735,7 @@ def make_handler():
                 fields,
                 PAGE_KEYS[chosen_page],
                 self.app.config.ai,
+                redactions=redactions,
             )
             with self.app._lock(sdir) as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -623,7 +748,10 @@ def make_handler():
                 if result["applied"]:
                     data = self.app.clean_data(data, self.app.read_photos(sdir))
                     new_rev = rev + 1
-                    _atomic_write(sdir / "draft.json", {"rev": new_rev, "data": data})
+                    _atomic_write(
+                        sdir / "draft.json",
+                        {"rev": new_rev, "data": data, "ssn": state.get("ssn", "")},
+                    )
                 payload = self.app.state_payload(sdir)
                 payload.update(
                     {
@@ -655,6 +783,14 @@ def make_handler():
                     if not isinstance(rotate, int) or isinstance(rotate, bool) or rotate not in (0, 90, 180, 270):
                         raise ClientError("Rotation must be 0, 90, 180 or 270.", 400)
                     target["rotate"] = rotate
+                if "redactions" in body:
+                    target["redactions"] = clean_redactions(body.get("redactions"), strict=True)
+                    if target["redactions"]:
+                        target["no_ssn"] = False
+                if "no_ssn" in body:
+                    if not isinstance(body["no_ssn"], bool):
+                        raise ClientError("no_ssn must be true or false.", 400)
+                    target["no_ssn"] = body["no_ssn"]
                 _atomic_write(sdir / "photos.json", photos)
             return self.reply({"photos": photos})
 
@@ -682,7 +818,10 @@ def make_handler():
                         row.pop("photo", None)
                         changed = True
                 if changed:
-                    _atomic_write(sdir / "draft.json", {"rev": state["rev"] + 1, "data": data})
+                    _atomic_write(
+                        sdir / "draft.json",
+                        {"rev": state["rev"] + 1, "data": data, "ssn": state.get("ssn", "")},
+                    )
                 payload = self.app.state_payload(sdir)
             return self.reply(payload)
 

@@ -24,6 +24,9 @@ import pymupdf as mu
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1"
 OPENROUTER_POLICY_GROUPS = ("anthropic", "google", "openai", "other", "xai")
+# These identifiers are handled locally and must never be requested from or
+# accepted from an AI model.
+AI_EXCLUDED_FIELDS = frozenset({"Social Security number", "Other SSN 1", "Other SSN 2"})
 BLOCKED_METADATA = {
     ipaddress.ip_address("169.254.169.254"),
     ipaddress.ip_address("100.100.100.200"),
@@ -334,13 +337,46 @@ def openrouter_key_policy(
     }
 
 
-def _prepare_image(image_bytes: bytes, rotation: int = 0) -> bytes:
+def _redact_pixmap(pix, redactions: list[dict] | None):
+    """Paint normalized rectangles black on a pixmap in original-image coordinates."""
+    if not redactions:
+        return pix
+    width, height, channels, stride = pix.width, pix.height, pix.n, pix.stride
+    buf = bytearray(pix.samples)
+    if channels == 4:
+        fill = b"\x00\x00\x00\xff" if pix.alpha else b"\x00\x00\x00\x00"
+    else:
+        fill = b"\x00" * channels
+    for redaction in redactions:
+        try:
+            x = float(redaction["x"])
+            y = float(redaction["y"])
+            w = float(redaction["w"])
+            h = float(redaction["h"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        x0 = max(0, min(width, int(x * width)))
+        y0 = max(0, min(height, int(y * height)))
+        x1 = max(0, min(width, int((x + w) * width + 0.999)))
+        y1 = max(0, min(height, int((y + h) * height + 0.999)))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        row = fill * (x1 - x0)
+        for row_y in range(y0, y1):
+            start = row_y * stride + x0 * channels
+            buf[start : start + len(row)] = row
+    return mu.Pixmap(pix.colorspace, width, height, bytes(buf), pix.alpha)
+
+
+def _prepare_image(image_bytes: bytes, rotation: int = 0, redactions: list[dict] | None = None) -> bytes:
     try:
         try:
             pix = mu.Pixmap(image_bytes)
         except Exception:
             doc = mu.open(stream=image_bytes, filetype="jpg")
             pix = doc[0].get_pixmap(alpha=False)
+        # Redactions use original-image coordinates, so apply them before rotating.
+        pix = _redact_pixmap(pix, redactions)
         mode = {
             90: mu.Pixmap.ROTATE_90,
             180: mu.Pixmap.ROTATE_180,
@@ -361,6 +397,8 @@ def _prepare_image(image_bytes: bytes, rotation: int = 0) -> bytes:
 def page_field_spec(fields: dict, page_keys: list[str]) -> list[dict]:
     spec = []
     for key in page_keys:
+        if key in AI_EXCLUDED_FIELDS:
+            continue
         item = fields[key]
         entry = {"id": key, "label": item["label"]}
         if item["options"]:
@@ -453,6 +491,7 @@ def analyze_page(
     page_keys: list[str],
     config: AIConfig,
     resolver=socket.getaddrinfo,
+    redactions: list[dict] | None = None,
 ) -> tuple[dict, bytes]:
     endpoint = endpoint_guard(
         settings["endpoint"], config, zdr_ack=_settings_ack(settings), resolver=resolver
@@ -460,7 +499,7 @@ def analyze_page(
     model = (settings.get("model") or "").strip()
     if not model:
         raise AIError("Choose an AI model in Local AI settings first.", 400)
-    jpeg = _prepare_image(image_bytes, rotation)
+    jpeg = _prepare_image(image_bytes, rotation, redactions)
     spec = page_field_spec(fields, page_keys)
     prompt = build_prompt(page, spec)
     payload = {
@@ -532,6 +571,9 @@ def apply_extraction(
     page_set = set(page_keys)
     applied, skipped = [], []
     for key, entry in raw.items():
+        if key in AI_EXCLUDED_FIELDS:
+            skipped.append({"id": key, "reason": "Handled locally; never sent to AI"})
+            continue
         if key not in page_set:
             skipped.append({"id": key, "reason": "Field is not on this page"})
             continue

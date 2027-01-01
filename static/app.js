@@ -4,8 +4,9 @@ const el = (tag, text = '', cls = '') => Object.assign(document.createElement(ta
 let fields, keys, data = {}, rev = 0, errors = {}, photos = [], ai = {settings: {}, config: {}};
 let current = null, page = 1, zoom = 100, photoZoom = 100, mode = 'Form', filter = 'All';
 let timer, busy, dirty = false, failed = false, currentPhoto = null;
-let photoRun = false, toastTimer;
+let photoRun = false, toastTimer, ssn = '', redactMode = false, redactionDrag = null;
 
+const SSN_KEY = 'Social Security number';
 const row = k => data[k] || {};
 const show = (k, v) => fields[k].options[v] || v || '—';
 const pageOf = k => fields[k].boxes[0].page;
@@ -38,9 +39,29 @@ function applyState(payload) {
   if (typeof payload.rev === 'number') rev = payload.rev;
   if (payload.data) data = payload.data;
   if (payload.errors) errors = payload.errors;
+  if (typeof payload.ssn === 'string') ssn = payload.ssn;
   if (Array.isArray(payload.photos)) photos = payload.photos;
   if (payload.ai) ai = payload.ai;
   refreshAIDot();
+  syncSsnUI();
+}
+
+function syncSsnUI() {
+  const input = $('ssn');
+  if (!input) return;
+  if (document.activeElement !== input && input.value !== ssn) input.value = ssn;
+  const err = $('ssnError');
+  if (!err) return;
+  if (/^\d{9}$/.test(ssn)) {
+    err.hidden = true;
+    err.textContent = '';
+  } else if (ssn) {
+    err.hidden = false;
+    err.textContent = 'Enter all 9 digits.';
+  } else {
+    err.hidden = false;
+    err.textContent = 'Required before AI transcription or export.';
+  }
 }
 
 function refreshAIDot() {
@@ -326,13 +347,77 @@ function showPhoto(id) {
   updatePhotoPanels();
 }
 
+function forwardPoint(p, q, rot) {
+  if (rot === 90) return [1 - q, p];
+  if (rot === 180) return [1 - p, 1 - q];
+  if (rot === 270) return [q, 1 - p];
+  return [p, q];
+}
+
+function inversePoint(u, v, rot) {
+  if (rot === 90) return [v, 1 - u];
+  if (rot === 180) return [1 - u, 1 - v];
+  if (rot === 270) return [1 - v, u];
+  return [u, v];
+}
+
+function rectFromPoints(points) {
+  const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+  const x0 = Math.max(0, Math.min(...xs)), y0 = Math.max(0, Math.min(...ys));
+  const x1 = Math.min(1, Math.max(...xs)), y1 = Math.min(1, Math.max(...ys));
+  return {x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0)};
+}
+
+function originalRectToDisplay(rect, rot) {
+  const pts = [
+    forwardPoint(rect.x, rect.y, rot),
+    forwardPoint(rect.x + rect.w, rect.y, rot),
+    forwardPoint(rect.x + rect.w, rect.y + rect.h, rot),
+    forwardPoint(rect.x, rect.y + rect.h, rot)
+  ];
+  return rectFromPoints(pts);
+}
+
+function displayRectToOriginal(u0, v0, u1, v1, rot) {
+  const pts = [
+    inversePoint(u0, v0, rot), inversePoint(u1, v0, rot),
+    inversePoint(u1, v1, rot), inversePoint(u0, v1, rot)
+  ];
+  const rect = rectFromPoints(pts);
+  return {x: +rect.x.toFixed(5), y: +rect.y.toFixed(5), w: +rect.w.toFixed(5), h: +rect.h.toFixed(5)};
+}
+
+function renderRedactions() {
+  const overlay = $('redactions');
+  if (!overlay) return;
+  overlay.replaceChildren();
+  const meta = photoMeta(currentPhoto);
+  const has = !!meta;
+  $('redact').classList.toggle('on', redactMode && has);
+  $('redact').disabled = !has || photoRun;
+  $('clearRedact').disabled = !has || !(meta.redactions || []).length || photoRun;
+  $('redactHint').hidden = !(redactMode && has);
+  $('frame').classList.toggle('redacting', !!(redactMode && has && !photoRun));
+  if (!has) return;
+  const rot = ((meta.rotate || 0) % 360 + 360) % 360;
+  for (const rect of meta.redactions || []) {
+    const d = originalRectToDisplay(rect, rot);
+    const node = el('div', '', 'redaction');
+    node.style.cssText = `left:${d.x * 100}%;top:${d.y * 100}%;width:${d.w * 100}%;height:${d.h * 100}%`;
+    overlay.append(node);
+  }
+}
+
 function updatePhotoPanels() {
   if (currentPhoto && !photoMeta(currentPhoto)) currentPhoto = null;
   const has = !!currentPhoto;
   $('blank').hidden = has;
   $('tools').hidden = !has;
   $('photobox').hidden = !has;
-  if (!has) return;
+  if (!has) {
+    renderRedactions();
+    return;
+  }
   options($('pick'), photos.map((p, i) => [p.id, photoLabel(p, i)]), currentPhoto);
   const src = '/photos/' + currentPhoto + '.jpg';
   if ($('photo').getAttribute('src') !== src) {
@@ -342,6 +427,7 @@ function updatePhotoPanels() {
     $('frame').style.height = '';
     $('photo').src = src;
   }
+  renderRedactions();
   requestAnimationFrame(applyPhotoTransform);
 }
 
@@ -363,6 +449,7 @@ function applyPhotoTransform() {
   img.style.width = rawW + 'px';
   img.style.height = rawH + 'px';
   img.style.transform = `translate(-50%,-50%) rotate(${rot}deg)`;
+  if (!redactionDrag) renderRedactions();
 }
 
 async function rotateCurrent(delta) {
@@ -418,10 +505,12 @@ async function flush() {
   if (busy) await busy;
   if (!dirty) return;
   dirty = false;
-  busy = send('save', JSON.stringify({data, rev})).then(s => {
+  busy = send('save', JSON.stringify({data, rev, ssn})).then(s => {
     rev = s.rev;
     errors = s.errors;
+    if (typeof s.ssn === 'string') ssn = s.ssn;
     failed = false;
+    syncSsnUI();
     if (!dirty) {
       $('save').textContent = 'Saved locally';
       stats();
@@ -648,24 +737,107 @@ function setTranscribeRunning(run) {
   $('trCancel').disabled = run;
   if (run) {
     $('trClose').title = 'Wait for transcription to finish';
-    for (const node of $('trList').querySelectorAll('input,select')) node.disabled = true;
+    for (const node of $('trList').querySelectorAll('input,select,button')) node.disabled = true;
     $('trOverwrite').disabled = true;
   } else {
     $('trClose').title = '';
-    for (const node of $('trList').querySelectorAll('input,select')) node.disabled = false;
+    for (const node of $('trList').querySelectorAll('input,select,button')) {
+      node.disabled = node.classList.contains('tr-redact') && !photoMeta(node.dataset.photo || '');
+    }
     $('trOverwrite').disabled = false;
+    updateTranscribeReady();
   }
   $('trOverwriteWrap').style.opacity = run ? '.55' : '';
 }
 
+function transcribeItems() {
+  return [...$('trList').children].map(itemEl => ({
+    el: itemEl,
+    id: itemEl.dataset.id,
+    check: itemEl.querySelector('.tr-check'),
+    page: +itemEl.querySelector('.tr-page').value,
+    result: itemEl.querySelector('.photo-result')
+  }));
+}
+
+function transcribeReadyForAI(id) {
+  const meta = photoMeta(id);
+  return !!(meta && ((meta.redactions || []).length || meta.no_ssn));
+}
+
+function updateTranscribeReady() {
+  if (photoRun || !$('trList').isConnected) return;
+  const items = transcribeItems();
+  const selected = items.filter(item => item.check.checked);
+  const blocked = selected.filter(item => !transcribeReadyForAI(item.id));
+  $('trStart').disabled = !selected.length || blocked.length > 0;
+  if (!selected.length) {
+    $('trSummary').textContent = 'Select at least one photo.';
+  } else if (blocked.length) {
+    $('trSummary').textContent = 'Black out the SSN on each checked photo or mark “No SSN on photo” before transcribing.';
+  } else if ($('trSummary').textContent.startsWith('Black out') || $('trSummary').textContent.startsWith('Select at least')) {
+    $('trSummary').textContent = '';
+  }
+}
+
 function openTranscribe() {
   const s = ai.settings || {};
+  if (!/^\d{9}$/.test(ssn)) {
+    syncSsnUI();
+    $('ssn').focus();
+    toast('Enter your 9-digit Social Security number first — it stays local and is never sent to AI.');
+    return;
+  }
   if (!s.model || !s.endpoint) {
     openAIDialog('Choose or detect a vision model before transcribing photos.');
     return;
   }
   fillTranscribe();
   $('trDialog').showModal();
+}
+
+function renderRowSsn(item, p) {
+  const wrap = item.querySelector('.photo-ssn');
+  if (!wrap) return;
+  wrap.replaceChildren();
+  wrap.className = 'photo-ssn';
+  const count = (p.redactions || []).length;
+  if (count) {
+    wrap.classList.add('ok');
+    wrap.textContent = `SSN blacked out (${count})`;
+    return;
+  }
+  wrap.classList.add('warn');
+  const label = el('label', '', 'check mini');
+  const cb = el('input');
+  cb.type = 'checkbox';
+  cb.className = 'tr-no-ssn';
+  cb.checked = !!p.no_ssn;
+  cb.onchange = async () => {
+    try {
+      const res = await post('photos/update', {id: p.id, no_ssn: cb.checked});
+      photos = res.photos;
+      renderRowSsn(item, photoMeta(p.id));
+      updateTranscribeReady();
+    } catch (e) {
+      toast(e.message);
+      cb.checked = !cb.checked;
+    }
+  };
+  label.append(cb, document.createTextNode('No SSN on photo'));
+  const btn = el('button', 'Redact', 'tr-redact');
+  btn.type = 'button';
+  btn.dataset.photo = p.id;
+  btn.onclick = () => {
+    if (photoRun) return;
+    $('trDialog').close();
+    showPhoto(p.id);
+    view('Compare');
+    redactMode = true;
+    renderRedactions();
+    toast('Drag a box over the SSN on this photo, then reopen AI transcribe.');
+  };
+  wrap.append(label, btn);
 }
 
 function fillTranscribe() {
@@ -692,6 +864,7 @@ function fillTranscribe() {
     cb.type = 'checkbox';
     cb.checked = true;
     cb.className = 'tr-check';
+    cb.onchange = () => updateTranscribeReady();
     cb.setAttribute('aria-label', 'Transcribe ' + photoLabel(p, i));
     const name = el('span', photoLabel(p, i), 'photo-name');
     if (p.name) name.title = p.name;
@@ -711,8 +884,10 @@ function fillTranscribe() {
         sel.value = String(p.page);
       }
     };
+    const ssnStatus = el('span', '', 'photo-ssn');
     const result = el('span', 'Ready', 'photo-result');
-    item.append(cb, name, sel, result);
+    item.append(cb, name, sel, ssnStatus, result);
+    renderRowSsn(item, p);
     $('trList').append(item);
   }
   setTranscribeRunning(false);
@@ -720,15 +895,14 @@ function fillTranscribe() {
 
 async function startTranscription() {
   if (photoRun) return;
-  const items = [...$('trList').children].map(itemEl => ({
-    el: itemEl,
-    id: itemEl.dataset.id,
-    check: itemEl.querySelector('.tr-check'),
-    page: +itemEl.querySelector('.tr-page').value,
-    result: itemEl.querySelector('.photo-result')
-  })).filter(item => item.check.checked);
+  const items = transcribeItems().filter(item => item.check.checked);
   if (!items.length) {
     $('trSummary').textContent = 'Select at least one photo.';
+    updateTranscribeReady();
+    return;
+  }
+  if (items.some(item => !transcribeReadyForAI(item.id))) {
+    updateTranscribeReady();
     return;
   }
   try {
@@ -830,6 +1004,90 @@ $('delPhoto').onclick = deleteCurrentPhoto;
 $('photo').onload = () => applyPhotoTransform();
 $('photo').onerror = () => toast('That photo could not be loaded.');
 
+$('ssn').oninput = () => {
+  const raw = $('ssn').value;
+  const digits = raw.replace(/\D/g, '').slice(0, 9);
+  if (raw !== digits) $('ssn').value = digits;
+  ssn = digits;
+  syncSsnUI();
+  schedule();
+};
+$('redact').onclick = () => {
+  const meta = photoMeta(currentPhoto);
+  if (!meta || photoRun) return;
+  redactMode = !redactMode;
+  renderRedactions();
+  if (redactMode) toast('Drag a box over the SSN on the photo.');
+};
+$('clearRedact').onclick = async () => {
+  const meta = photoMeta(currentPhoto);
+  if (!meta || photoRun || !(meta.redactions || []).length) return;
+  if (!confirm('Clear all blacked-out areas on this photo?')) return;
+  try {
+    const res = await post('photos/update', {id: meta.id, redactions: []});
+    photos = res.photos;
+    renderRedactions();
+    toast('Blackout areas cleared.');
+  } catch (e) {
+    toast(e.message);
+  }
+};
+
+const redactionOverlay = $('redactions');
+function redactionPoint(e) {
+  const box = $('frame').getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(1, (e.clientX - box.left) / box.width)),
+    y: Math.max(0, Math.min(1, (e.clientY - box.top) / box.height))
+  };
+}
+redactionOverlay.addEventListener('pointerdown', e => {
+  if (!redactMode || photoRun || !photoMeta(currentPhoto)) return;
+  if (!e.isPrimary || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  e.preventDefault();
+  const start = redactionPoint(e);
+  const draft = el('div', '', 'redaction draft');
+  draft.style.cssText = `left:${start.x * 100}%;top:${start.y * 100}%;width:0;height:0`;
+  redactionOverlay.append(draft);
+  redactionDrag = {start, draft, cur: null};
+  try { redactionOverlay.setPointerCapture(e.pointerId); } catch (_) {}
+});
+redactionOverlay.addEventListener('pointermove', e => {
+  if (!redactionDrag) return;
+  const point = redactionPoint(e);
+  const x0 = Math.min(redactionDrag.start.x, point.x), y0 = Math.min(redactionDrag.start.y, point.y);
+  const x1 = Math.max(redactionDrag.start.x, point.x), y1 = Math.max(redactionDrag.start.y, point.y);
+  redactionDrag.cur = {x: x0, y: y0, w: x1 - x0, h: y1 - y0};
+  redactionDrag.draft.style.cssText = `left:${x0 * 100}%;top:${y0 * 100}%;width:${(x1 - x0) * 100}%;height:${(y1 - y0) * 100}%`;
+});
+redactionOverlay.addEventListener('pointercancel', () => {
+  if (!redactionDrag) return;
+  redactionDrag.draft.remove();
+  redactionDrag = null;
+});
+redactionOverlay.addEventListener('pointerup', async e => {
+  if (!redactionDrag) return;
+  const drag = redactionDrag;
+  redactionDrag = null;
+  try { redactionOverlay.releasePointerCapture(e.pointerId); } catch (_) {}
+  drag.draft.remove();
+  if (!drag.cur || drag.cur.w < 0.015 || drag.cur.h < 0.015) return;
+  const meta = photoMeta(currentPhoto);
+  if (!meta) return;
+  const rot = ((meta.rotate || 0) % 360 + 360) % 360;
+  const rect = displayRectToOriginal(drag.cur.x, drag.cur.y, drag.cur.x + drag.cur.w, drag.cur.y + drag.cur.h, rot);
+  if (rect.w < 0.005 || rect.h < 0.005) return;
+  const redactions = [...(meta.redactions || []), rect].slice(0, 30);
+  try {
+    const res = await post('photos/update', {id: meta.id, redactions});
+    photos = res.photos;
+    renderRedactions();
+    toast('Area blacked out — AI will not see it.');
+  } catch (err) {
+    toast(err.message);
+  }
+});
+
 $('scope').onchange = e => { if (e.target.value) navigate(+e.target.value); else list(); };
 $('search').oninput = list;
 $('prev').onclick = () => navigate(page - 1);
@@ -913,9 +1171,15 @@ $('export').onclick = async () => {
       go(pageOf(current), true);
       return;
     }
+    if (!/^\d{9}$/.test(ssn)) {
+      syncSsnUI();
+      $('ssn').focus();
+      toast('Enter your 9-digit Social Security number before exporting.');
+      return;
+    }
     const count = keys.filter(k => row(k).now).length;
     const unreviewed = keys.filter(k => row(k).now && !row(k).verified).length;
-    $('summary').textContent = count + ' filled · ' + (keys.length - count) + ' blank · ' + unreviewed + ' filled answers awaiting review.';
+    $('summary').textContent = count + ' filled · ' + (keys.length - count) + ' blank · ' + unreviewed + ' filled answers awaiting review. SSN autofilled locally.';
     $('dialog').showModal();
   } catch (e) {
     toast(e.message);
@@ -956,12 +1220,13 @@ window.addEventListener('resize', () => {
 
 async function init() {
   fields = await getJSON('fields.json');
-  keys = Object.keys(fields);
+  keys = Object.keys(fields).filter(k => k !== SSN_KEY);
   const pages = Array.from({length: 12}, (_, i) => [i + 1, 'Page ' + (i + 1)]);
   options($('page'), pages, 1);
   options($('scope'), [['', 'All pages'], ...pages]);
   const s = await getJSON('state');
   applyState(s);
+  syncSsnUI();
   currentPhoto = photos.length ? photos[0].id : null;
   updatePhotoPanels();
   view(photos.length ? 'Compare' : 'Form');

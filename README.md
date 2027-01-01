@@ -3,7 +3,8 @@
 A local-first web app for reviewing a California Unemployment Insurance Application (DE 1101ID) before faxing. Upload photos of last year's application, let a **local vision model** transcribe answers into the "Last year" column, compare them with this year's answers, and export a filled 12-page PDF or an 11-page fax draft.
 
 - **Local AI recommended** — talks to an OpenAI-compatible server such as LM Studio or Unsloth Studio. No cloud service is required.
-- **Remote API opt-in with ZDR** — using a remote API such as OpenRouter for this form is **not recommended**, because photos and answers can include SSN, driver's license, address, and employment history. If you use one anyway, use a provider with **Zero Data Retention (ZDR)**. The app requires an explicit acknowledgment, forces OpenRouter request-level ZDR, and can be locked to local-only with `ALLOW_REMOTE_AI=0`.
+- **Local-only Social Security number** — you type your own 9-digit SSN in a local field; it autofills every PDF page and is never included in AI prompts, requests, or accepted from AI responses. Photos must have the SSN blacked out (or be explicitly marked "No SSN on photo") before any AI request.
+- **Remote API opt-in with ZDR** — using a remote API such as OpenRouter for this form is **not recommended**, because photos and answers can still include your name, address, driver's license, and employment history. If you use one anyway, use a provider with **Zero Data Retention (ZDR)**. The app requires an explicit acknowledgment, forces OpenRouter request-level ZDR, and can be locked to local-only with `ALLOW_REMOTE_AI=0`.
 - **Docker-ready** — one container, one data volume, no external assets or telemetry.
 - **Per-browser workspaces** — each session gets an HttpOnly, SameSite=Strict cookie and its own folder on the server, so one browser's draft and photos are not visible to another.
 
@@ -64,7 +65,7 @@ The browser talks only to this app. The app's server calls the configured endpoi
 
 ## Remote APIs (not recommended)
 
-**Do not send this form to a remote API unless you accept the risk and use a provider with Zero Data Retention (ZDR).** DE 1101ID contains SSN, driver's license, address, and employment details. Remote providers receive the photos and transcribed answers off your machine.
+**Do not send this form to a remote API unless you accept the risk and use a provider with Zero Data Retention (ZDR).** DE 1101ID contains SSN, driver's license, address, and employment details. The app keeps SSN local and excludes/redacts it before AI, but a remote provider still receives your photos (with your blackouts) and other transcribed answers off your machine.
 
 If you still choose a remote API:
 
@@ -87,13 +88,26 @@ OpenRouter steps:
 
 Remote API usage may cost money and is subject to the provider's terms. This project is not affiliated with OpenRouter or any other provider.
 
+## Local-only SSN and photo blackouts
+
+1. Enter your **9-digit Social Security number** in the **Social Security number** box at the top of the answer list. It is required before **AI transcribe** or **Export PDF**.
+   - It is stored in `draft.json` under a separate `ssn` slot and autofilled into the SSN boxes on every PDF page when previewing and exporting.
+   - The AI field list excludes `Social Security number`, `Other SSN 1`, and `Other SSN 2`; the prompt never contains your typed SSN; AI responses containing those fields are rejected/skipped.
+   - v0.2 drafts that stored SSN inside generic draft data are migrated into the local-only `ssn` slot on load.
+2. **Black out the SSN on every photo before using AI**:
+   - Select a photo, press **Black out SSN**, and drag a box over the SSN on the page. Repeat for any other SSN copies on that photo. The black rectangles are saved with the photo and painted black onto a copy before any AI request (including when the photo is rotated/resized for the model). The original photo stays local and is not sent to AI.
+   - If a photo truly has no visible SSN, open **AI transcribe** and tick **No SSN on photo** for that photo.
+   - **AI transcribe is disabled/refused server-side** until the local SSN is valid and each checked photo has at least one blackout or the "No SSN on photo" mark. The app cannot detect SSN text locally: you must cover the entire SSN area. Marking "No SSN on photo" when an SSN is visible would still send it.
+
 ## Workflow
 
-1. **Add photos** of the previous year's application (or scans). The app resizes and stores JPEG copies in this workspace. Assign each photo to a form page in the **Transcribe photos** dialog; the page is guessed from filenames or upload order and can be changed there or with **Rotate** controls.
-2. Open **AI transcribe**. Each checked photo is sent to your configured model with only that page's field list. The model returns filled fields as JSON. Only **Last year** answers and review notes are written; **This year** is never changed, and existing last-year answers are kept unless you tick **Replace existing last-year answers**.
-3. Review the suggested answers in the **Review** filter. Uncertain readings come back as notes with no value rather than guesses. Fill or correct anything missing, link reference photos, and press **Mark reviewed**.
-4. Fill **This year** manually or with **Use last year →** where the answer is the same. The PDF preview updates live and flags format conflicts.
-5. **Export PDF**:
+1. Enter your **Social Security number** in the local-only box (required before AI transcription or export).
+2. **Add photos** of the previous year's application (or scans). The app resizes and stores JPEG copies in this workspace. Assign each photo to a form page in the **Transcribe photos** dialog; the page is guessed from filenames or upload order and can be changed there or with **Rotate** controls.
+3. **Black out the SSN** on each photo (or mark **No SSN on photo**) as described above.
+4. Open **AI transcribe**. Each checked photo is sent to your configured model as a blacked-out copy with only that page's field list (SSN fields excluded). The model returns filled fields as JSON. Only **Last year** answers and review notes are written; **This year** is never changed, and existing last-year answers are kept unless you tick **Replace existing last-year answers**.
+5. Review the suggested answers in the **Review** filter. Uncertain readings come back as notes with no value rather than guesses. Fill or correct anything missing, link reference photos, and press **Mark reviewed**.
+6. Fill **This year** manually or with **Use last year →** where the answer is the same. The PDF preview updates live and flags format conflicts.
+7. **Export PDF**:
    - **All 12 pages** — fillable PDF including EDD instructions.
    - **Fax draft · 1–11** — pages 1–11 only, matching EDD's fax instructions.
 
@@ -102,8 +116,10 @@ The fax draft follows the EDD instruction that page 12 should not be mailed or f
 ## Privacy and data handling
 
 - No analytics, CDNs, remote fonts, or third-party scripts. The UI loads only local assets.
-- Photos and answers are stored unencrypted in the workspace folder under `DATA_DIR`. Encrypt the volume or host disk if you need at-rest protection.
-- **Clear workspace** in the Local AI dialog deletes the session's draft answers, photos, and links. AI settings are kept.
+- Photos, answers, and the local SSN are stored unencrypted in the workspace folder under `DATA_DIR`. Encrypt the volume or host disk if you need at-rest protection.
+- **Clear workspace** in the Local AI dialog deletes the session's draft answers, local SSN, photos, and links. AI settings are kept.
+- AI requests never include the typed SSN or SSN field definitions, and AI-returned SSN fields are skipped. Any photo sent to AI must have a saved blackout rectangle or the "No SSN on photo" flag, and blackout rectangles are rasterized into black pixels before rotation/resizing and before the request leaves the server.
+- Blackout coverage is manual: the app does not OCR or automatically detect SSNs in photos. Draw boxes over every SSN instance on each photo; "No SSN on photo" is an explicit assertion, not a detection result.
 - Local endpoints (loopback, private network, link-local except cloud metadata) work without confirmation. Remote endpoints require `ALLOW_REMOTE_AI=1` (the default) **and** an explicit ZDR acknowledgment stored with that workspace's settings; without the acknowledgment the server refuses the endpoint too. Cloud metadata addresses are always blocked. AI requests bypass environment proxies and HTTP redirects.
 - For OpenRouter, `provider.zdr=true` restricts inference routing to ZDR endpoints (plus Safety Retention endpoints if your OpenRouter account/guardrail allows them). `data_collection="deny"` excludes training/retention endpoints. OpenRouter may still retain request metadata and screen for CSAM as described in its ZDR policy. Generic remote endpoints are not verified by this app.
 - This is a single-user/local-network tool. It has session isolation but no login screen; if you expose it beyond localhost, put it behind HTTPS and authentication you trust.
