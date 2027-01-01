@@ -1,0 +1,22 @@
+services:
+  claim-review:
+    build: .
+    image: claim-review:local
+    ports:
+      - "8080:8080"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      DATA_DIR: /data
+      AI_PRESET_HOST: host.docker.internal
+      AI_DEFAULT_ENDPOINT: http://host.docker.internal:1234/v1
+      ALLOW_REMOTE_AI: "0"
+      AI_TIMEOUT_SECONDS: "180"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - claim_data:/data
+    restart: unless-stopped
+
+volumes:
+  claim_data:

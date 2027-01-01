@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claim review · DE 1101ID</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <svg width="32" height="34" viewBox="0 0 32 34" fill="none" aria-hidden="true"><rect x="3" y="6" width="21" height="26" rx="4" stroke="#91dcc3" stroke-width="2"/><rect x="9" y="1" width="21" height="26" rx="4" fill="#91dcc3"/><path d="M14 14l4 4 7-9" stroke="#173749" stroke-width="2.6"/></svg>
+  <strong>Claim review</strong>
+  <small>California UI &nbsp; / &nbsp; DE 1101ID</small>
+  <span class="push"></span>
+  <small id="save">Local draft</small>
+  <button id="aiBtn" type="button" title="Local AI settings"><span class="status-dot" id="aiDot"></span>Local AI</button>
+  <button id="transcribe" type="button">AI transcribe</button>
+  <input hidden id="files" type="file" multiple accept="image/*">
+  <button id="up" type="button">＋ Add photos</button>
+  <button class="primary" id="export" type="button">Export PDF ↓</button>
+</header>
+<main>
+  <aside>
+    <div class="filters">
+      <div class="row"><h2>Application answers</h2><small class="push" id="count"></small></div>
+      <div class="row">
+        <input id="search" type="search" placeholder="Search questions or answers" aria-label="Search questions or answers">
+        <select id="scope" aria-label="Filter page"></select>
+      </div>
+      <div class="tabs" id="tabs"></div>
+    </div>
+    <div id="list"></div>
+  </aside>
+  <section>
+    <div class="bar">
+      <div id="modes" class="tabs"></div>
+      <div class="row">
+        <button id="prev" type="button" aria-label="Previous page">‹</button>
+        <select id="page" aria-label="PDF page"></select>
+        <button id="next" type="button" aria-label="Next page">›</button>
+      </div>
+      <div class="row">
+        <button id="minus" type="button" aria-label="Zoom out">−</button>
+        <button id="zoom" type="button" title="Fit width">100%</button>
+        <button id="plus" type="button" aria-label="Zoom in">＋</button>
+      </div>
+    </div>
+    <div hidden id="warning"></div>
+    <div id="stage">
+      <div id="source" hidden>
+        <div id="tools">
+          <select id="pick" aria-label="Photo"></select>
+          <button id="rotl" type="button" title="Rotate left" aria-label="Rotate left">⟲</button>
+          <button id="rotr" type="button" title="Rotate right" aria-label="Rotate right">⟳</button>
+          <button id="sm" type="button" aria-label="Zoom photo out">−</button>
+          <button id="lg" type="button" aria-label="Zoom photo in">＋</button>
+          <button id="delPhoto" type="button" title="Remove this photo">Remove</button>
+        </div>
+        <div id="blank" class="empty">
+          <h2>Last year’s photos</h2>
+          <p>Add photos or scans of the previous application. Photos stay in this workspace and are sent only to the AI endpoint you choose.</p>
+          <button id="add" type="button">＋ Add photos</button>
+        </div>
+        <div class="scroll" id="photobox" hidden><div id="frame"><img id="photo" alt="Reference photo"></div></div>
+      </div>
+      <div id="dest">
+        <div class="scroll" id="paper"><div class="sheet" id="sheet"><img id="pdf" alt="Rendered application page"><div id="overlay"></div></div></div>
+      </div>
+    </div>
+    <footer>
+      <span><i style="background:#ffd266"></i>Selected</span>
+      <span><i></i>Blank</span>
+      <span><i style="background:#7cd1b6"></i>Same / new</span>
+      <span><i style="background:#f6af65"></i>Changed</span>
+      <span class="push">Editable PDF · Rev. 6 (6-22)</span>
+    </footer>
+  </section>
+</main>
+
+<dialog id="dialog">
+  <h2>Export for review</h2>
+  <p id="summary"></p>
+  <p>Check the Review tab before faxing. Only this year’s answers go into the PDF. Review blanks and any applicable attachments. Page 12 says not to mail or fax it.</p>
+  <p>This downloads a copy. Nothing is submitted.</p>
+  <div class="row">
+    <button id="cancel" type="button">Cancel</button>
+    <button id="download" type="button">All 12 pages</button>
+    <button id="fax" class="primary" type="button">Fax draft · 1–11</button>
+  </div>
+</dialog>
+
+<dialog id="aiDialog" class="panel-dialog">
+  <div class="dialog-head"><h2>Local AI</h2><button class="close" id="aiClose" type="button" aria-label="Close">×</button></div>
+  <p id="aiGuard" class="guard"></p>
+  <div class="preset-row" id="aiPresets"></div>
+  <label class="field">Endpoint <small>OpenAI-compatible base URL</small>
+    <input id="aiEndpoint" type="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:1234/v1">
+  </label>
+  <label class="field">Model <small>Vision-capable model loaded on that server</small>
+    <input id="aiModel" list="aiModels" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="Detect models or type a model id">
+    <datalist id="aiModels"></datalist>
+  </label>
+  <div class="row" style="margin-top:8px">
+    <select id="aiModelSelect" aria-label="Detected models" style="flex:1"><option value="">Detect models to choose…</option></select>
+  </div>
+  <label class="field">API key <small id="aiKeyHint">Optional for local servers; stored only on this server</small>
+    <input id="aiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="Optional">
+  </label>
+  <label class="check" id="aiClearKeyWrap" hidden><input id="aiClearKey" type="checkbox"> Remove the stored API key</label>
+  <p id="aiStatus" class="hint" role="status"></p>
+  <p class="hint">Form photos and answers go from this app’s server only to the endpoint above. The local-only guard blocks public endpoints unless the server explicitly allows them.</p>
+  <div class="dialog-actions">
+    <button id="resetWorkspace" class="danger-quiet" type="button">Clear workspace</button>
+    <span class="push"></span>
+    <button id="aiCancel" type="button">Cancel</button>
+    <button id="aiDetect" type="button">Save &amp; detect models</button>
+    <button id="aiSave" class="primary" type="button">Save</button>
+  </div>
+</dialog>
+
+<dialog id="trDialog" class="panel-dialog">
+  <div class="dialog-head"><h2>Transcribe photos</h2><button class="close" id="trClose" type="button" aria-label="Close">×</button></div>
+  <p id="trIntro" class="hint"></p>
+  <div id="trEmpty" class="empty compact" hidden>
+    <p>No photos in this workspace yet. Add photos of last year’s application first.</p>
+    <button id="trAddPhotos" type="button">＋ Add photos</button>
+  </div>
+  <div id="trList" class="photo-list"></div>
+  <label class="check" id="trOverwriteWrap"><input id="trOverwrite" type="checkbox"> Replace existing last-year answers</label>
+  <div id="trProgressWrap" hidden>
+    <div class="progress"><div id="trProgress"></div></div>
+    <p id="trProgressText" class="hint"></p>
+  </div>
+  <p id="trSummary" class="hint" role="status"></p>
+  <div class="dialog-actions">
+    <span class="push"></span>
+    <button id="trCancel" type="button">Close</button>
+    <button id="trStart" class="primary" type="button">Start transcription</button>
+  </div>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

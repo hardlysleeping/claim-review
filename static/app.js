@@ -1,0 +1,865 @@
+const $ = id => document.getElementById(id);
+const el = (tag, text = '', cls = '') => Object.assign(document.createElement(tag), {textContent: text, className: cls});
+
+let fields, keys, data = {}, rev = 0, errors = {}, photos = [], ai = {settings: {}, config: {}};
+let current = null, page = 1, zoom = 100, photoZoom = 100, mode = 'Form', filter = 'All';
+let timer, busy, dirty = false, failed = false, currentPhoto = null;
+let photoRun = false, toastTimer;
+
+const row = k => data[k] || {};
+const show = (k, v) => fields[k].options[v] || v || '—';
+const pageOf = k => fields[k].boxes[0].page;
+const photoMeta = id => photos.find(p => p.id === id);
+const photoLabel = (p, i) => `Photo ${i + 1} · page ${p.page}`;
+
+function toast(message) {
+  const node = $('toast');
+  node.textContent = message;
+  node.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { node.hidden = true; }, 4200);
+}
+
+function buttons(id, labels, on, fn) {
+  $(id).replaceChildren(...labels.map(name => {
+    const b = el('button', name, name === on ? 'on' : '');
+    b.type = 'button';
+    b.onclick = () => fn(name);
+    return b;
+  }));
+}
+
+function options(node, items, val) {
+  node.replaceChildren(...items.map(([v, l]) => new Option(l, v)));
+  node.value = val || '';
+}
+
+function applyState(payload) {
+  if (typeof payload.rev === 'number') rev = payload.rev;
+  if (payload.data) data = payload.data;
+  if (payload.errors) errors = payload.errors;
+  if (Array.isArray(payload.photos)) photos = payload.photos;
+  if (payload.ai) ai = payload.ai;
+  refreshAIDot();
+}
+
+function refreshAIDot() {
+  const s = ai.settings || {};
+  const ok = !!(s.saved && s.model && s.endpoint);
+  $('aiDot').classList.toggle('on', ok);
+  $('aiBtn').title = ok ? `Local AI: ${s.model} at ${s.endpoint}` : 'Configure local AI';
+}
+
+async function errorFromResponse(res) {
+  let message = `Request failed (${res.status})`;
+  try {
+    const body = await res.json();
+    if (body && body.error) message = body.error;
+  } catch (_) {
+    try {
+      const text = await res.text();
+      if (text) message = text.slice(0, 240);
+    } catch (_) {}
+  }
+  return new Error(message);
+}
+
+async function post(path, payload) {
+  const res = await fetch('/' + path, {
+    method: 'POST',
+    headers: {'X-Review': '1', 'Content-Type': 'application/json'},
+    body: JSON.stringify(payload || {})
+  });
+  if (!res.ok) throw await errorFromResponse(res);
+  return res.json();
+}
+
+async function postBlob(path, payload) {
+  const res = await fetch('/' + path, {
+    method: 'POST',
+    headers: {'X-Review': '1', 'Content-Type': 'application/json'},
+    body: JSON.stringify(payload || {})
+  });
+  if (!res.ok) throw await errorFromResponse(res);
+  return res.blob();
+}
+
+async function postRaw(path, blob) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: {'X-Review': '1', 'Content-Type': 'image/jpeg'},
+    body: blob
+  });
+  if (!res.ok) throw await errorFromResponse(res);
+  return res.json();
+}
+
+async function getJSON(path) {
+  const res = await fetch(path);
+  if (!res.ok) throw await errorFromResponse(res);
+  return res.json();
+}
+
+function status(k) {
+  const {old, now} = row(k);
+  return errors[k] ? 'Fix' : old ? (now ? (old === now ? 'Same' : 'Changed') : 'Pending') : (now ? 'New' : 'Blank');
+}
+
+function needs(k) {
+  const r = row(k);
+  return !!(errors[k] || ((r.old || r.now || r.note) && !r.verified));
+}
+
+function stats() {
+  $('count').textContent = keys.filter(k => row(k).now).length + ' of ' + keys.length + ' filled';
+  const n = Object.keys(errors).length;
+  $('warning').hidden = !n && !failed;
+  $('warning').textContent = failed
+    ? 'Save failed. Keep this tab open and check the local service or another open draft.'
+    : n + ' flagged. Check the Review tab before export.';
+}
+
+function badge(k, node) {
+  const s = status(k);
+  node.textContent = errors[k] || s;
+  node.className = errors[k] ? 'bad' : s.toLowerCase();
+  if (needs(k) && !errors[k]) node.textContent += ' · Check';
+  else if (row(k).verified && !errors[k]) node.textContent += ' · Reviewed';
+}
+
+function list() {
+  stats();
+  buttons('tabs', ['All', 'Same', 'Changed', 'New', 'Review'], filter, v => { filter = v; list(); });
+  const q = $('search').value.toLowerCase().trim();
+  const scope = +$('scope').value;
+  const L = $('list');
+  L.replaceChildren();
+  for (const k of keys) {
+    const f = fields[k], r = row(k), s = status(k);
+    if (scope && !f.boxes.some(b => b.page === scope)) continue;
+    if (filter === 'Review' ? (!errors[k] && !needs(k)) : filter !== 'All' && s !== filter) continue;
+    if (q && ![k, f.label, r.old, r.now, r.note, ...Object.values(f.options)].join(' ').toLowerCase().includes(q)) continue;
+    const box = el('div', '', 'entry' + (current === k ? ' chosen' : ''));
+    const b = el('button', '', 'item');
+    b.type = 'button';
+    const meta = el('small', k === 'Social Security number' ? 'All pages' : 'Page ' + pageOf(k));
+    const tag = el('span');
+    badge(k, tag);
+    meta.append(tag);
+    b.append(meta, document.createTextNode(f.label));
+    if (current !== k && (r.old || r.now)) b.append(el('span', show(k, r.old) + '  →  ' + show(k, r.now), 'value'));
+    b.onclick = () => select(k, scope || pageOf(k));
+    box.append(b);
+    if (k === current) box.append(editor(k, tag));
+    L.append(box);
+  }
+  if (!L.children.length) L.append(el('p', 'No matching answers. Try All or clear the search.', 'empty'));
+}
+
+function editor(k, tag) {
+  const f = fields[k], r = row(k);
+  const div = el('div', '', 'edit'), pair = el('div', '', 'pair');
+
+  function change(key, value, keepVerified = false) {
+    const next = {...row(k), [key]: value};
+    if (!keepVerified) delete next.verified;
+    data[k] = next;
+    delete errors[k];
+    badge(k, tag);
+    stats();
+    schedule();
+    overlay();
+  }
+
+  for (const key of ['old', 'now']) {
+    const label = el('label', key === 'old' ? 'Last year' : 'This year');
+    const opts = Object.entries(f.options);
+    const input = el(opts.length ? 'select' : 'input');
+    input.id = key;
+    if (opts.length) options(input, [['', 'Select…'], ...opts], r[key]);
+    else {
+      input.value = r[key] || '';
+      input.autocomplete = 'off';
+      input.placeholder = f.label.toLowerCase().includes('two digit month') ? 'MM/DD/YYYY' : 'Enter answer';
+    }
+    input.oninput = () => { change(key, input.value); if (key === 'old') copy.disabled = !input.value; };
+    input.onchange = () => { if (key === 'now') jump(false); };
+    label.append(input);
+    pair.append(label);
+  }
+
+  const actions = el('div', '', 'actions');
+  const copy = el('button', 'Use last year →');
+  copy.type = 'button';
+  copy.disabled = !r.old;
+  copy.onclick = () => {
+    if ($('now').value && $('now').value !== $('old').value && !confirm('Replace this year’s answer?')) return;
+    $('now').value = $('old').value;
+    $('now').oninput();
+    jump(false);
+  };
+  const link = el('select');
+  link.setAttribute('aria-label', 'Linked reference photo');
+  options(link, [['', 'Link photo…'], ...photos.map((p, i) => [p.id, photoLabel(p, i)])], r.photo || '');
+  link.onchange = () => {
+    change('photo', link.value);
+    if (link.value) { showPhoto(link.value); view('Compare'); }
+  };
+  const review = el('button', r.verified ? 'Reviewed ✓' : 'Mark reviewed');
+  review.type = 'button';
+  review.disabled = !(r.old || r.now || r.note);
+  review.onclick = () => {
+    data[k] = {...row(k), verified: !r.verified};
+    delete errors[k];
+    list();
+    schedule();
+  };
+  actions.append(copy, link, review);
+
+  const note = el('input');
+  note.id = 'note';
+  note.placeholder = 'Source or review note';
+  note.setAttribute('aria-label', note.placeholder);
+  note.value = r.note || '';
+  note.oninput = () => change('note', note.value);
+  div.append(pair, actions);
+  if (r.note) div.append(el('p', r.note));
+  div.append(note);
+  return div;
+}
+
+function select(k, p, from = false) {
+  current = k;
+  if (from) {
+    $('scope').value = '';
+    filter = 'All';
+    $('search').value = '';
+  }
+  const targetPage = p || pageOf(k);
+  if (row(k).photo && photoMeta(row(k).photo)) {
+    showPhoto(row(k).photo);
+    view('Compare', false);
+  } else {
+    const match = photos.find(ph => ph.page === targetPage);
+    if (match && mode !== 'Photos' && mode !== 'Form') showPhoto(match.id);
+  }
+  list();
+  const chosen = document.querySelector('.chosen');
+  if (chosen && $('list').firstChild) $('list').scrollTop = Math.max(0, chosen.offsetTop - $('list').firstChild.offsetTop);
+  go(targetPage, true);
+}
+
+function overlay() {
+  $('overlay').replaceChildren();
+  for (const k of keys) for (const b of fields[k].boxes) {
+    if (b.page !== page) continue;
+    const v = row(k).now, hit = !b.opt || v === b.opt;
+    const box = el('button', '', 'box ' + (current === k && (hit || !v) ? 'active' : hit && v ? (status(k) === 'Changed' ? 'diff' : 'filled') : ''));
+    box.type = 'button';
+    box.style.cssText = 'left:' + b.x / 6.12 + '%;top:' + b.y / 7.92 + '%;width:' + b.w / 6.12 + '%;height:' + b.h / 7.92 + '%';
+    box.title = fields[k].label + (b.opt ? ' · ' + show(k, b.opt) : '');
+    box.setAttribute('aria-label', box.title);
+    box.onclick = () => select(k, page, true);
+    $('overlay').append(box);
+  }
+}
+
+function jump(smooth) {
+  requestAnimationFrame(() => {
+    const a = document.querySelector('.box.active'), p = $('paper');
+    if (!a) return;
+    p.scrollTo({top: a.offsetTop - p.clientHeight * 0.4, left: a.offsetLeft - p.clientWidth * 0.33, behavior: smooth ? 'smooth' : 'instant'});
+  });
+}
+
+function go(p, focus = false) {
+  page = p;
+  $('page').value = p;
+  $('prev').disabled = p === 1;
+  $('next').disabled = p === 12;
+  const path = '/page/' + page + '?rev=' + rev;
+  if ($('pdf').getAttribute('src') !== path) {
+    $('pdf').style.visibility = 'hidden';
+    $('pdf').src = path;
+  }
+  overlay();
+  if (focus) jump(true);
+}
+
+function navigate(p) {
+  const match = photos.find(ph => ph.page === p);
+  if (match) showPhoto(match.id);
+  else if (p === 12 && mode !== 'Photos') view('Form');
+  current = null;
+  filter = 'All';
+  $('search').value = '';
+  $('scope').value = p;
+  list();
+  $('list').scrollTop = 0;
+  $('paper').scrollTo(0, 0);
+  go(p);
+}
+
+function resize(n) {
+  zoom = Math.max(70, Math.min(300, n));
+  $('sheet').style.width = zoom + '%';
+  $('zoom').textContent = zoom + '%';
+  jump(false);
+}
+
+function view(v, doJump = true) {
+  mode = v;
+  buttons('modes', ['Form', 'Compare', 'Photos'], v, view);
+  $('source').hidden = v === 'Form';
+  $('dest').hidden = v === 'Photos';
+  $('stage').classList.toggle('stage-photos', v === 'Photos');
+  if (v === 'Photos' && photos.length && (!currentPhoto || !photoMeta(currentPhoto))) currentPhoto = photos[0].id;
+  if (v === 'Compare' && !currentPhoto && photos.length) currentPhoto = photos[0].id;
+  updatePhotoPanels();
+  if (v !== 'Photos' && doJump) jump(false);
+  if (v !== 'Form') requestAnimationFrame(applyPhotoTransform);
+}
+
+function showPhoto(id) {
+  if (!photoMeta(id)) return;
+  currentPhoto = id;
+  updatePhotoPanels();
+}
+
+function updatePhotoPanels() {
+  if (currentPhoto && !photoMeta(currentPhoto)) currentPhoto = null;
+  const has = !!currentPhoto;
+  $('blank').hidden = has;
+  $('tools').hidden = !has;
+  $('photobox').hidden = !has;
+  if (!has) return;
+  options($('pick'), photos.map((p, i) => [p.id, photoLabel(p, i)]), currentPhoto);
+  const src = '/photos/' + currentPhoto + '.jpg';
+  if ($('photo').getAttribute('src') !== src) {
+    $('photo').style.width = '';
+    $('photo').style.height = '';
+    $('frame').style.width = '';
+    $('frame').style.height = '';
+    $('photo').src = src;
+  }
+  requestAnimationFrame(applyPhotoTransform);
+}
+
+function applyPhotoTransform() {
+  const meta = photoMeta(currentPhoto);
+  if (!meta) return;
+  const img = $('photo'), frame = $('frame'), box = $('photobox');
+  const natW = img.naturalWidth, natH = img.naturalHeight;
+  if (!natW || !natH || !box.clientWidth) return;
+  const rot = ((meta.rotate || 0) % 360 + 360) % 360;
+  const rotated = rot % 180 !== 0;
+  const availW = Math.max(120, box.clientWidth - 40);
+  const availH = Math.max(120, box.clientHeight - 40);
+  const fit = rotated ? Math.min(availW / natH, availH / natW) : Math.min(availW / natW, availH / natH);
+  const scale = Math.max(0.03, fit * (photoZoom / 100));
+  const rawW = natW * scale, rawH = natH * scale;
+  frame.style.width = (rotated ? rawH : rawW) + 'px';
+  frame.style.height = (rotated ? rawW : rawH) + 'px';
+  img.style.width = rawW + 'px';
+  img.style.height = rawH + 'px';
+  img.style.transform = `translate(-50%,-50%) rotate(${rot}deg)`;
+}
+
+async function rotateCurrent(delta) {
+  const meta = photoMeta(currentPhoto);
+  if (!meta || photoRun) return;
+  const rotate = ((meta.rotate || 0) + delta + 360) % 360;
+  try {
+    const res = await post('photos/update', {id: meta.id, rotate});
+    photos = res.photos;
+    applyPhotoTransform();
+    if (!$('trDialog').open) updatePhotoPanels();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function deleteCurrentPhoto() {
+  const meta = photoMeta(currentPhoto);
+  if (!meta || photoRun) return;
+  if (!confirm('Remove this photo from the workspace?')) return;
+  try {
+    const res = await post('photos/delete', {id: meta.id});
+    applyState(res);
+    currentPhoto = photos.length ? photos[0].id : null;
+    updatePhotoPanels();
+    list();
+    if (mode !== 'Form') requestAnimationFrame(applyPhotoTransform);
+    toast('Photo removed.');
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function send(path, body) {
+  const res = await fetch('/' + path, {
+    method: 'POST',
+    headers: {'X-Review': '1', 'Content-Type': 'application/json'},
+    body
+  });
+  if (!res.ok) throw await errorFromResponse(res);
+  return (path === 'export' || path === 'fax') ? res.blob() : res.json();
+}
+
+function schedule() {
+  dirty = true;
+  $('save').textContent = 'Saving…';
+  clearTimeout(timer);
+  timer = setTimeout(() => flush().catch(() => {}), 450);
+}
+
+async function flush() {
+  clearTimeout(timer);
+  if (busy) await busy;
+  if (!dirty) return;
+  dirty = false;
+  busy = send('save', JSON.stringify({data, rev})).then(s => {
+    rev = s.rev;
+    errors = s.errors;
+    failed = false;
+    if (!dirty) {
+      $('save').textContent = 'Saved locally';
+      stats();
+      go(page);
+      const tag = document.querySelector('.chosen small span');
+      if (tag && current) badge(current, tag);
+    }
+  }).catch(e => {
+    dirty = failed = true;
+    $('save').textContent = 'Unsaved';
+    stats();
+    throw e;
+  }).finally(() => { busy = null; });
+  await busy;
+  if (dirty) await flush();
+}
+
+/* ---------- Local AI settings ---------- */
+
+function updatePresetSelection() {
+  const value = $('aiEndpoint').value.trim().replace(/\/+$/, '');
+  [...$('aiPresets').children].forEach(b => {
+    const endpoint = (b.dataset.endpoint || '').replace(/\/+$/, '');
+    b.classList.toggle('on', endpoint === value);
+  });
+}
+
+function fillAIDialog(message = '') {
+  const s = ai.settings || {}, c = ai.config || {};
+  $('aiGuard').textContent = c.allow_remote
+    ? 'Remote endpoints are allowed by this server. Only use an endpoint you trust.'
+    : 'Local-only guard on: public endpoints are blocked. ' + (c.preset_host && c.preset_host !== '127.0.0.1' ? 'Inside Docker, host.docker.internal reaches a local AI server on this machine.' : '');
+  $('aiGuard').className = 'guard' + (c.allow_remote ? ' remote' : '');
+  $('aiEndpoint').value = s.endpoint || c.default_endpoint || '';
+  $('aiModel').value = s.model || '';
+  $('aiKey').value = '';
+  $('aiKey').placeholder = s.has_api_key ? 'Stored — type to replace' : 'Optional';
+  $('aiKeyHint').textContent = s.has_api_key
+    ? 'A key is stored on this server. Leave blank to keep it.'
+    : 'Optional for local servers; stored only on this server';
+  $('aiClearKeyWrap').hidden = !s.has_api_key;
+  $('aiClearKey').checked = false;
+  const presets = $('aiPresets');
+  presets.replaceChildren();
+  for (const p of c.presets || []) {
+    const b = el('button', p.name);
+    b.type = 'button';
+    b.dataset.endpoint = p.endpoint;
+    b.onclick = () => {
+      $('aiEndpoint').value = p.endpoint;
+      updatePresetSelection();
+      $('aiStatus').textContent = 'Preset filled. Press “Save & detect models”.';
+    };
+    presets.append(b);
+  }
+  updatePresetSelection();
+  const select = $('aiModelSelect');
+  select.replaceChildren(new Option('Detect models to choose…', ''));
+  $('aiModels').replaceChildren();
+  $('aiStatus').textContent = message;
+}
+
+function openAIDialog(message = '') {
+  fillAIDialog(message);
+  $('aiDialog').showModal();
+  $('aiEndpoint').focus();
+}
+
+async function saveAISettings(closeAfter = false) {
+  const payload = {
+    endpoint: $('aiEndpoint').value.trim(),
+    model: $('aiModel').value.trim()
+  };
+  if ($('aiKey').value.trim()) payload.api_key = $('aiKey').value.trim();
+  if ($('aiClearKey').checked) payload.clear_api_key = true;
+  const res = await post('api/ai/settings', payload);
+  ai = res;
+  refreshAIDot();
+  const s = ai.settings;
+  $('aiEndpoint').value = s.endpoint;
+  $('aiKey').value = '';
+  $('aiKey').placeholder = s.has_api_key ? 'Stored — type to replace' : 'Optional';
+  $('aiKeyHint').textContent = s.has_api_key
+    ? 'A key is stored on this server. Leave blank to keep it.'
+    : 'Optional for local servers; stored only on this server';
+  $('aiClearKeyWrap').hidden = !s.has_api_key;
+  $('aiClearKey').checked = false;
+  updatePresetSelection();
+  if (closeAfter) {
+    $('aiDialog').close();
+    toast(s.model ? 'Local AI settings saved.' : 'Endpoint saved. Add a model when you are ready.');
+  }
+  return ai;
+}
+
+async function detectModels() {
+  const data = await getJSON('api/ai/models');
+  const models = data.models || [];
+  const select = $('aiModelSelect');
+  select.replaceChildren(new Option(models.length ? `${models.length} detected — choose one` : 'No models found', ''));
+  for (const model of models) select.append(new Option(model, model));
+  const list = $('aiModels');
+  list.replaceChildren(...models.map(model => { const o = document.createElement('option'); o.value = model; return o; }));
+  const currentModel = $('aiModel').value.trim();
+  if (models.length) {
+    if (!currentModel) $('aiModel').value = models[0];
+    select.value = models.includes($('aiModel').value.trim()) ? $('aiModel').value.trim() : '';
+    return models;
+  }
+  return models;
+}
+
+/* ---------- AI transcription ---------- */
+
+function setTranscribeRunning(run) {
+  photoRun = run;
+  $('trStart').disabled = run;
+  $('trClose').disabled = run;
+  $('trCancel').disabled = run;
+  if (run) {
+    $('trClose').title = 'Wait for transcription to finish';
+    for (const node of $('trList').querySelectorAll('input,select')) node.disabled = true;
+    $('trOverwrite').disabled = true;
+  } else {
+    $('trClose').title = '';
+    for (const node of $('trList').querySelectorAll('input,select')) node.disabled = false;
+    $('trOverwrite').disabled = false;
+  }
+  $('trOverwriteWrap').style.opacity = run ? '.55' : '';
+}
+
+function openTranscribe() {
+  const s = ai.settings || {};
+  if (!s.model || !s.endpoint) {
+    openAIDialog('Choose or detect a vision model before transcribing photos.');
+    return;
+  }
+  fillTranscribe();
+  $('trDialog').showModal();
+}
+
+function fillTranscribe() {
+  const s = ai.settings;
+  $('trIntro').textContent = `Each checked photo is sent to ${s.model} at ${s.endpoint}. Filled answers are imported into “Last year” only; “This year” is never changed.`;
+  const hasPhotos = photos.length > 0;
+  $('trEmpty').hidden = hasPhotos;
+  $('trList').hidden = !hasPhotos;
+  $('trOverwriteWrap').hidden = !hasPhotos;
+  $('trStart').hidden = !hasPhotos;
+  $('trProgressWrap').hidden = true;
+  $('trProgress').style.width = '0';
+  $('trProgressText').textContent = '';
+  $('trSummary').textContent = '';
+  $('trList').replaceChildren();
+  for (let i = 0; i < photos.length; i++) {
+    const p = photos[i];
+    const item = el('div', '', 'photo-item');
+    item.dataset.id = p.id;
+    const cb = el('input');
+    cb.type = 'checkbox';
+    cb.checked = true;
+    cb.className = 'tr-check';
+    cb.setAttribute('aria-label', 'Transcribe ' + photoLabel(p, i));
+    const name = el('span', photoLabel(p, i), 'photo-name');
+    if (p.name) name.title = p.name;
+    const sel = el('select');
+    sel.className = 'tr-page';
+    sel.setAttribute('aria-label', 'Form page for ' + photoLabel(p, i));
+    for (let n = 1; n <= 11; n++) sel.append(new Option('Page ' + n, n));
+    sel.value = String(p.page);
+    sel.onchange = async () => {
+      try {
+        const res = await post('photos/update', {id: p.id, page: +sel.value});
+        photos = res.photos;
+        if (currentPhoto === p.id) updatePhotoPanels();
+        list();
+      } catch (e) {
+        toast(e.message);
+        sel.value = String(p.page);
+      }
+    };
+    const result = el('span', 'Ready', 'photo-result');
+    item.append(cb, name, sel, result);
+    $('trList').append(item);
+  }
+  setTranscribeRunning(false);
+}
+
+async function startTranscription() {
+  if (photoRun) return;
+  const items = [...$('trList').children].map(itemEl => ({
+    el: itemEl,
+    id: itemEl.dataset.id,
+    check: itemEl.querySelector('.tr-check'),
+    page: +itemEl.querySelector('.tr-page').value,
+    result: itemEl.querySelector('.photo-result')
+  })).filter(item => item.check.checked);
+  if (!items.length) {
+    $('trSummary').textContent = 'Select at least one photo.';
+    return;
+  }
+  try {
+    await flush();
+  } catch (e) {
+    $('trSummary').textContent = 'Save failed: ' + e.message;
+    return;
+  }
+  setTranscribeRunning(true);
+  $('trProgressWrap').hidden = false;
+  $('trSummary').textContent = '';
+  let filled = 0, skipped = 0, done = 0, failure = null;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    item.el.classList.remove('done', 'error');
+    item.result.textContent = 'Reading…';
+    $('trProgressText').textContent = `Transcribing ${i + 1} of ${items.length} — page ${item.page}…`;
+    $('trProgress').style.width = (i / items.length * 100) + '%';
+    try {
+      const res = await post('api/ai/extract', {rev, photo: item.id, page: item.page, overwrite: $('trOverwrite').checked});
+      applyState(res);
+      done++;
+      const values = (res.applied || []).filter(x => !x.note_only).length;
+      const notes = (res.applied || []).filter(x => x.note_only).length;
+      const skip = (res.skipped || []).length;
+      filled += values;
+      skipped += skip;
+      item.result.textContent = values || notes
+        ? `${values} filled${notes ? ' + ' + notes + ' note' + (notes === 1 ? '' : 's') : ''}${skip ? ' · ' + skip + ' skipped' : ''}`
+        : (skip ? `${skip} skipped` : 'No answers found');
+      item.el.classList.add('done');
+    } catch (e) {
+      item.el.classList.add('error');
+      item.result.textContent = 'Failed';
+      failure = e;
+      break;
+    }
+  }
+  setTranscribeRunning(false);
+  if (failure) {
+    $('trSummary').textContent = 'Stopped: ' + failure.message;
+    if (done) { list(); go(page); }
+    return;
+  }
+  $('trProgress').style.width = '100%';
+  $('trProgressText').textContent = `Finished ${done} of ${items.length} photo${items.length === 1 ? '' : 's'}.`;
+  $('trSummary').textContent = `Filled ${filled} last-year answer${filled === 1 ? '' : 's'}${skipped ? ` and skipped ${skipped}` : ''}. Review them before copying anything to this year.`;
+  if (filled || done) {
+    filter = 'Review';
+    $('scope').value = '';
+    $('search').value = '';
+    current = null;
+  }
+  list();
+  go(page);
+  if (filled) toast(`AI filled ${filled} last-year answer${filled === 1 ? '' : 's'} — review them.`);
+}
+
+/* ---------- Photos & upload ---------- */
+
+$('files').onchange = async e => {
+  try {
+    for (const file of e.target.files) {
+      const img = await createImageBitmap(file);
+      const canvas = el('canvas');
+      const scale = Math.min(1, 3200 / Math.max(img.width, img.height));
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = 'white';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      img.close();
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.94));
+      const res = await postRaw('upload?name=' + encodeURIComponent(file.name || 'photo.jpg'), blob);
+      photos = res.photos;
+      currentPhoto = res.photo.id;
+      updatePhotoPanels();
+      view('Compare');
+      list();
+      toast('Photo added.');
+    }
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    e.target.value = '';
+  }
+};
+
+/* ---------- Event wiring ---------- */
+
+$('add').onclick = $('up').onclick = () => $('files').click();
+$('pick').onchange = e => { showPhoto(e.target.value); };
+$('sm').onclick = () => { photoZoom = Math.max(50, Math.min(400, photoZoom - 25)); applyPhotoTransform(); };
+$('lg').onclick = () => { photoZoom = Math.max(50, Math.min(400, photoZoom + 25)); applyPhotoTransform(); };
+$('rotl').onclick = () => rotateCurrent(-90);
+$('rotr').onclick = () => rotateCurrent(90);
+$('delPhoto').onclick = deleteCurrentPhoto;
+$('photo').onload = () => applyPhotoTransform();
+$('photo').onerror = () => toast('That photo could not be loaded.');
+
+$('scope').onchange = e => { if (e.target.value) navigate(+e.target.value); else list(); };
+$('search').oninput = list;
+$('prev').onclick = () => navigate(page - 1);
+$('next').onclick = () => navigate(page + 1);
+$('page').onchange = e => navigate(+e.target.value);
+$('minus').onclick = () => resize(zoom - 20);
+$('plus').onclick = () => resize(zoom + 20);
+$('zoom').onclick = () => resize(100);
+$('pdf').onload = () => { $('pdf').style.visibility = 'visible'; };
+$('pdf').onerror = () => toast('Page could not be rendered. Reload the site.');
+
+$('aiBtn').onclick = () => openAIDialog();
+$('aiClose').onclick = $('aiCancel').onclick = () => $('aiDialog').close();
+$('aiEndpoint').oninput = () => { updatePresetSelection(); };
+$('aiModelSelect').onchange = e => { if (e.target.value) $('aiModel').value = e.target.value; };
+$('aiSave').onclick = async () => {
+  try {
+    $('aiStatus').textContent = 'Saving…';
+    await saveAISettings(true);
+  } catch (e) {
+    $('aiStatus').textContent = e.message;
+  }
+};
+$('aiDetect').onclick = async () => {
+  try {
+    $('aiStatus').textContent = 'Saving endpoint…';
+    await saveAISettings(false);
+    $('aiStatus').textContent = 'Checking for models…';
+    const models = await detectModels();
+    if (models.length) {
+      if (!ai.settings.model && $('aiModel').value.trim()) {
+        await saveAISettings(false);
+      }
+      const chosen = $('aiModel').value.trim();
+      $('aiStatus').textContent = `Found ${models.length} model${models.length === 1 ? '' : 's'}.` + (chosen ? ` Using ${chosen}. Press Save if you change the model.` : '');
+    } else {
+      $('aiStatus').textContent = 'Connected, but the server listed no models. Load a vision model, then detect again.';
+    }
+  } catch (e) {
+    $('aiStatus').textContent = e.message;
+  }
+};
+$('resetWorkspace').onclick = async () => {
+  if (!confirm('Clear this workspace? All draft answers, photos, and links will be deleted. AI settings are kept.')) return;
+  try {
+    const res = await post('api/reset', {confirm: 'clear'});
+    applyState(res);
+    current = null;
+    currentPhoto = null;
+    filter = 'All';
+    $('search').value = '';
+    $('scope').value = '';
+    view('Form');
+    list();
+    go(1);
+    $('aiDialog').close();
+    toast('Workspace cleared.');
+  } catch (e) {
+    $('aiStatus').textContent = e.message;
+  }
+};
+
+$('transcribe').onclick = openTranscribe;
+$('trDialog').addEventListener('cancel', e => { if (photoRun) e.preventDefault(); });
+$('trClose').onclick = $('trCancel').onclick = () => { if (!photoRun) $('trDialog').close(); };
+$('trAddPhotos').onclick = () => { $('trDialog').close(); $('files').click(); };
+$('trStart').onclick = startTranscription;
+
+$('export').onclick = async () => {
+  try {
+    await flush();
+    if (Object.keys(errors).length) {
+      filter = 'Review';
+      $('scope').value = $('search').value = '';
+      current = Object.keys(errors)[0];
+      list();
+      go(pageOf(current), true);
+      return;
+    }
+    const count = keys.filter(k => row(k).now).length;
+    const unreviewed = keys.filter(k => row(k).now && !row(k).verified).length;
+    $('summary').textContent = count + ' filled · ' + (keys.length - count) + ' blank · ' + unreviewed + ' filled answers awaiting review.';
+    $('dialog').showModal();
+  } catch (e) {
+    toast(e.message);
+  }
+};
+$('cancel').onclick = () => $('dialog').close();
+for (const type of ['download', 'fax']) {
+  $(type).onclick = async () => {
+    try {
+      const a = el('a');
+      a.href = URL.createObjectURL(await postBlob(type === 'fax' ? 'fax' : 'export', {rev}));
+      a.download = type === 'fax' ? 'DE1101ID-fax-draft.pdf' : 'DE1101ID-editable.pdf';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      $('dialog').close();
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+}
+
+window.onbeforeunload = e => {
+  if (dirty || busy) {
+    e.preventDefault();
+    e.returnValue = true;
+  }
+};
+
+let resizeQueued = false;
+window.addEventListener('resize', () => {
+  if (resizeQueued) return;
+  resizeQueued = true;
+  requestAnimationFrame(() => {
+    resizeQueued = false;
+    if (mode !== 'Form') applyPhotoTransform();
+  });
+});
+
+async function init() {
+  fields = await getJSON('fields.json');
+  keys = Object.keys(fields);
+  const pages = Array.from({length: 12}, (_, i) => [i + 1, 'Page ' + (i + 1)]);
+  options($('page'), pages, 1);
+  options($('scope'), [['', 'All pages'], ...pages]);
+  const s = await getJSON('state');
+  applyState(s);
+  currentPhoto = photos.length ? photos[0].id : null;
+  updatePhotoPanels();
+  view(photos.length ? 'Compare' : 'Form');
+  if (location.hash === '#review') filter = 'Review';
+  list();
+  const first = (location.hash === '#review' ? Object.keys(errors)[0] : '') || (row('Text50').now ? 'Text50' : '') || keys.find(k => row(k).old || row(k).now) || keys[0];
+  select(first, pageOf(first));
+}
+
+init().catch(e => {
+  console.error(e);
+  toast('Could not load the workspace: ' + e.message);
+});
