@@ -20,8 +20,11 @@ from ai import (
     AIError,
     analyze_page,
     apply_extraction,
+    classify_endpoint,
     endpoint_guard,
+    is_openrouter,
     list_models,
+    openrouter_key_policy,
 )
 from form import GROUPS, PAGE_KEYS, check, fields, pdf, verify
 
@@ -172,16 +175,36 @@ class App:
     def ai_public(self, sdir: Path) -> dict:
         stored = self.read_ai(sdir)
         public = self.config.ai.public()
+        endpoint = stored.get("endpoint") or self.config.ai.default_endpoint
+        if stored and "remote" in stored:
+            remote = bool(stored.get("remote"))
+        elif stored:
+            try:
+                _, remote = classify_endpoint(endpoint)
+            except AIError:
+                remote = False
+        else:
+            remote = False
+        provider = stored.get("provider") or (
+            "openrouter" if is_openrouter(endpoint) else ("remote" if remote else "local")
+        )
         settings = {
-            "endpoint": stored.get("endpoint") or self.config.ai.default_endpoint,
+            "endpoint": endpoint,
             "model": stored.get("model", ""),
             "has_api_key": bool(stored.get("api_key")),
             "saved": bool(stored),
+            "remote": remote,
+            "provider": provider,
+            "zdr_ack": bool(stored.get("zdr_ack")) and remote,
         }
         return {"settings": settings, "config": public}
 
     def save_ai(self, sdir: Path, old: dict, body: dict) -> dict:
-        endpoint = endpoint_guard(str(body.get("endpoint", "")), self.config.ai)
+        raw_endpoint = str(body.get("endpoint", ""))
+        normalized, remote = classify_endpoint(raw_endpoint)
+        zdr_ack = body.get("zdr_ack") is True
+        endpoint = endpoint_guard(normalized, self.config.ai, zdr_ack=zdr_ack)
+        provider = "openrouter" if is_openrouter(endpoint) else ("remote" if remote else "local")
         model = body.get("model", "")
         if not isinstance(model, str):
             raise ClientError("Model must be text.")
@@ -195,7 +218,14 @@ class App:
                 raise ClientError("API key must be text.")
             if provided.strip():
                 api_key = provided.strip()[:1000]
-        saved = {"endpoint": endpoint, "model": model, "api_key": api_key}
+        saved = {
+            "endpoint": endpoint,
+            "model": model,
+            "api_key": api_key,
+            "remote": remote,
+            "provider": provider,
+            "zdr_ack": bool(remote and zdr_ack),
+        }
         _atomic_write(sdir / "ai.json", saved)
         return saved
 
@@ -418,9 +448,20 @@ def make_handler():
             if path == "/api/ai/models":
                 _, sdir = self._session(create=False)
                 stored = self.app.read_ai(sdir)
-                endpoint = stored.get("endpoint") or self.app.config.ai.default_endpoint
-                models = list_models(endpoint, stored.get("api_key", ""), self.app.config.ai)
-                return self.reply({"models": models, "endpoint": endpoint})
+                settings = (
+                    stored
+                    if stored.get("endpoint")
+                    else {"endpoint": self.app.config.ai.default_endpoint, "api_key": "", "zdr_ack": False}
+                )
+                endpoint = settings["endpoint"]
+                models = list_models(settings, self.app.config.ai)
+                payload = {"models": models, "endpoint": endpoint, "provider": "local", "zdr": None}
+                if is_openrouter(endpoint):
+                    payload["provider"] = "openrouter"
+                    payload["zdr"] = openrouter_key_policy(settings, self.app.config.ai)
+                elif settings.get("remote"):
+                    payload["provider"] = "remote"
+                return self.reply(payload)
             match = re.fullmatch(r"/photos/([a-f0-9]{24})\.jpg", path)
             if match:
                 _, sdir = self._session(create=False)

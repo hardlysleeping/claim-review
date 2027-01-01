@@ -87,9 +87,17 @@ dialog h2{margin-bottom:6px}
 .panel-dialog p{margin:8px 0}
 .guard{padding:8px 10px;border-radius:8px;background:#edf6f5;color:#07564c;font-size:12px}
 .guard.remote{background:#fff0e7;color:#944e07}
+.remote-warning{margin-top:10px;padding:10px 12px;border:1px solid #efc7a8;border-radius:9px;background:#fff6ed;color:#6d3a14;font-size:12px}
+.remote-warning>strong{display:block;font-size:13px;color:#8a3b0c;margin-bottom:3px}
+.remote-warning p{margin:5px 0;font-size:12px;line-height:1.45}
+.remote-warning p strong{font-weight:700;color:inherit}
+.remote-warning .check{color:#6d3a14;margin-top:8px;font-weight:600}
 .preset-row{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0 4px}
 .preset-row button{font-size:12px;padding:6px 9px}
 .preset-row button.on{border-color:#086b61;background:#edf6f5;color:#07564c;font-weight:600}
+.preset-row button[data-kind="remote"].on{border-color:#c46a1b;background:#fff3e6;color:#8a3b0c}
+.zdr-ok{color:var(--green)}
+.zdr-warn{color:#944e07}
 .field{display:block;font-size:12px;font-weight:600;margin-top:11px}
 .field small{display:block;font-weight:400;margin:1px 0 4px}
 .field input{width:100%;font-size:14px;font-weight:400}

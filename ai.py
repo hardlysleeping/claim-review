@@ -1,7 +1,10 @@
-"""OpenAI-compatible local AI client with a local-network guard.
+"""OpenAI-compatible AI client with a local-first, ZDR-required remote guard.
 
-The app talks only to the endpoint configured by the user. By default any
-endpoint that resolves to a public IP is refused before a request is made.
+Local endpoints are recommended. Remote endpoints are allowed only when the
+server operator has not disabled them and the user has explicitly confirmed the
+remote-API/ZDR warning for that session. OpenRouter requests always force
+request-level ZDR routing and deny data collection; generic remote endpoints
+cannot be verified by this app.
 """
 from __future__ import annotations
 
@@ -19,6 +22,8 @@ from dataclasses import dataclass
 import pymupdf as mu
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1"
+OPENROUTER_POLICY_GROUPS = ("anthropic", "google", "openai", "other", "xai")
 BLOCKED_METADATA = {
     ipaddress.ip_address("169.254.169.254"),
     ipaddress.ip_address("100.100.100.200"),
@@ -35,14 +40,14 @@ class AIError(Exception):
 
 @dataclass(frozen=True)
 class AIConfig:
-    allow_remote: bool = False
+    allow_remote: bool = True
     default_endpoint: str = "http://127.0.0.1:1234/v1"
     preset_host: str = "127.0.0.1"
     timeout: int = 180
 
     @classmethod
     def from_env(cls) -> "AIConfig":
-        remote = os.environ.get("ALLOW_REMOTE_AI", "0").strip().lower()
+        remote = os.environ.get("ALLOW_REMOTE_AI", "1").strip().lower()
         host = os.environ.get("AI_PRESET_HOST", "127.0.0.1").strip() or "127.0.0.1"
         endpoint = (
             os.environ.get("AI_DEFAULT_ENDPOINT", "").strip()
@@ -53,7 +58,7 @@ class AIConfig:
         except ValueError:
             timeout = 180
         return cls(
-            allow_remote=remote in {"1", "true", "yes", "on"},
+            allow_remote=remote not in {"0", "false", "no", "off"},
             default_endpoint=endpoint,
             preset_host=host,
             timeout=timeout,
@@ -61,14 +66,26 @@ class AIConfig:
 
     def public(self) -> dict:
         host = self.preset_host
+        presets = [
+            {"id": "lmstudio", "name": "LM Studio", "endpoint": f"http://{host}:1234/v1", "kind": "local"},
+            {"id": "unsloth", "name": "Unsloth Studio", "endpoint": f"http://{host}:8888/v1", "kind": "local"},
+        ]
+        if self.allow_remote:
+            presets.append(
+                {
+                    "id": "openrouter",
+                    "name": "OpenRouter (ZDR)",
+                    "endpoint": OPENROUTER_ENDPOINT,
+                    "kind": "remote",
+                    "zdr": True,
+                }
+            )
         return {
             "default_endpoint": self.default_endpoint,
-            "presets": [
-                {"id": "lmstudio", "name": "LM Studio", "endpoint": f"http://{host}:1234/v1"},
-                {"id": "unsloth", "name": "Unsloth Studio", "endpoint": f"http://{host}:8888/v1"},
-            ],
+            "presets": presets,
             "allow_remote": self.allow_remote,
             "preset_host": host,
+            "openrouter_endpoint": OPENROUTER_ENDPOINT,
         }
 
 
@@ -130,32 +147,56 @@ def resolve_host(host: str, resolver=socket.getaddrinfo) -> list[ipaddress.IPv4A
     return addresses
 
 
-def endpoint_guard(endpoint: str, config: AIConfig, resolver=socket.getaddrinfo) -> str:
-    """Return a normalized endpoint or raise AIError when it is not local."""
+def is_openrouter(endpoint: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(normalize_endpoint(endpoint)).hostname or "").lower()
+    except AIError:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
+
+def classify_endpoint(endpoint: str, resolver=socket.getaddrinfo) -> tuple[str, bool]:
+    """Return (normalized endpoint, is_remote). Metadata addresses always raise."""
     normalized = normalize_endpoint(endpoint)
     parts = urllib.parse.urlsplit(normalized)
-    host = parts.hostname or ""
-    if config.allow_remote:
-        return normalized
-    local_names = {"localhost", "host.docker.internal", "host-gateway"}
+    host = (parts.hostname or "").lower()
     try:
         addresses = resolve_host(host, resolver)
     except AIError:
         if host == "host-gateway":
-            return normalized
+            return normalized, False
         raise
-    if not addresses and host not in local_names:
-        raise AIError(f"Could not resolve the endpoint host “{host}”.", 400)
+    remote = False
     for address in addresses:
         if address in BLOCKED_METADATA:
             raise AIError("That endpoint points at a cloud metadata address, which is blocked.", 400)
         if not (address.is_loopback or address.is_private or address.is_link_local):
-            raise AIError(
-                "Blocked non-local AI endpoint. This app is local-only by default; "
-                "use an endpoint on this machine or your private network, or set "
-                "ALLOW_REMOTE_AI=1 on the server to permit remote endpoints.",
-                400,
-            )
+            remote = True
+    return normalized, remote
+
+
+def endpoint_guard(
+    endpoint: str,
+    config: AIConfig,
+    zdr_ack: bool = False,
+    resolver=socket.getaddrinfo,
+) -> str:
+    """Return a normalized endpoint or raise AIError if it is disallowed."""
+    normalized, remote = classify_endpoint(endpoint, resolver)
+    if not remote:
+        return normalized
+    if not config.allow_remote:
+        raise AIError(
+            "Remote AI endpoints are disabled by the server operator "
+            "(ALLOW_REMOTE_AI=0). Use a local endpoint or ask the operator to enable remote APIs.",
+            400,
+        )
+    if zdr_ack is not True:
+        raise AIError(
+            "Remote APIs are not recommended for this form. Confirm the remote-API and "
+            "Zero Data Retention (ZDR) warning before using a remote endpoint.",
+            400,
+        )
     return normalized
 
 
@@ -215,9 +256,13 @@ def _request_json(url: str, api_key: str, payload: dict | None, timeout: int):
         raise AIError("The AI server did not return valid JSON. Is the endpoint OpenAI-compatible?") from exc
 
 
-def list_models(endpoint: str, api_key: str, config: AIConfig, resolver=socket.getaddrinfo) -> list[str]:
-    base = endpoint_guard(endpoint, config, resolver)
-    data = _request_json(f"{base}/models", api_key, None, min(config.timeout, 30))
+def _settings_ack(settings: dict) -> bool:
+    return settings.get("zdr_ack") is True
+
+
+def list_models(settings: dict, config: AIConfig, resolver=socket.getaddrinfo) -> list[str]:
+    base = endpoint_guard(settings["endpoint"], config, zdr_ack=_settings_ack(settings), resolver=resolver)
+    data = _request_json(f"{base}/models", settings.get("api_key", ""), None, min(config.timeout, 30))
     items = data.get("data") if isinstance(data, dict) else None
     if not isinstance(items, list):
         items = data.get("models") if isinstance(data, dict) else None
@@ -226,9 +271,67 @@ def list_models(endpoint: str, api_key: str, config: AIConfig, resolver=socket.g
     models = []
     for item in items:
         model_id = item.get("id") if isinstance(item, dict) else item
-        if isinstance(model_id, str) and model_id.strip():
-            models.append(model_id.strip())
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        # When a server publishes input modalities (e.g. OpenRouter), keep only vision models.
+        if isinstance(item, dict) and isinstance(item.get("architecture"), dict):
+            modalities = item["architecture"].get("input_modalities")
+            if isinstance(modalities, list) and modalities:
+                if "image" not in {str(value).lower() for value in modalities}:
+                    continue
+        models.append(model_id.strip())
     return sorted(dict.fromkeys(models))
+
+
+def openrouter_key_policy(
+    settings: dict,
+    config: AIConfig,
+    resolver=socket.getaddrinfo,
+) -> dict | None:
+    """Inspect an OpenRouter key's ZDR/data policy; never returns the key."""
+    base = endpoint_guard(settings["endpoint"], config, zdr_ack=_settings_ack(settings), resolver=resolver)
+    if not is_openrouter(base):
+        return None
+    api_key = settings.get("api_key", "")
+    if not api_key:
+        return {
+            "verified": False,
+            "error": "Add an OpenRouter API key to inspect its ZDR policy.",
+            "zdr_required": {},
+            "all_groups_required": False,
+            "training_disabled": False,
+        }
+    try:
+        data = _request_json(f"{base}/key", api_key, None, min(config.timeout, 30))
+    except AIError as exc:
+        return {
+            "verified": False,
+            "error": exc.message,
+            "zdr_required": {},
+            "all_groups_required": False,
+            "training_disabled": False,
+        }
+    payload = data.get("data") if isinstance(data, dict) else None
+    policy = payload.get("data_policy") if isinstance(payload, dict) else None
+    if not isinstance(policy, dict):
+        return {
+            "verified": False,
+            "error": "OpenRouter did not return the key's data policy.",
+            "zdr_required": {},
+            "all_groups_required": False,
+            "training_disabled": False,
+        }
+    raw_zdr = policy.get("zdr_required")
+    zdr_required = raw_zdr if isinstance(raw_zdr, dict) else {}
+    all_groups = all(bool(zdr_required.get(group)) for group in OPENROUTER_POLICY_GROUPS)
+    return {
+        "verified": True,
+        "error": "",
+        "zdr_required": {group: bool(zdr_required.get(group)) for group in OPENROUTER_POLICY_GROUPS},
+        "all_groups_required": all_groups,
+        "training_disabled": bool(policy.get("paid_model_training_disabled"))
+        and bool(policy.get("free_model_training_disabled")),
+    }
 
 
 def _prepare_image(image_bytes: bytes, rotation: int = 0) -> bytes:
@@ -351,7 +454,9 @@ def analyze_page(
     config: AIConfig,
     resolver=socket.getaddrinfo,
 ) -> tuple[dict, bytes]:
-    endpoint = endpoint_guard(settings["endpoint"], config, resolver)
+    endpoint = endpoint_guard(
+        settings["endpoint"], config, zdr_ack=_settings_ack(settings), resolver=resolver
+    )
     model = (settings.get("model") or "").strip()
     if not model:
         raise AIError("Choose an AI model in Local AI settings first.", 400)
@@ -377,6 +482,10 @@ def analyze_page(
         "max_tokens": 2048,
         "stream": False,
     }
+    if is_openrouter(endpoint):
+        # Per-request ZDR enforcement. Safety Retention endpoints can still be
+        # eligible unless the account/guardrail is set to "ZDR only".
+        payload["provider"] = {"zdr": True, "data_collection": "deny"}
     response = _request_json(
         f"{endpoint}/chat/completions",
         settings.get("api_key", ""),

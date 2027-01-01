@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DATA_DIR=/data \
     AI_PRESET_HOST=host.docker.internal \
     AI_DEFAULT_ENDPOINT=http://host.docker.internal:1234/v1 \
-    ALLOW_REMOTE_AI=0 \
+    ALLOW_REMOTE_AI=1 \
     AI_TIMEOUT_SECONDS=180
 
 WORKDIR /app

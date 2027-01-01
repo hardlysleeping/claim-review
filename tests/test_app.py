@@ -10,6 +10,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import pymupdf as mu
 from pypdf import PdfReader
@@ -38,6 +39,11 @@ class MockAI(ThreadingHTTPServer):
         self.requests = []
         self.models = ["vision-test", "other-model"]
         self.extraction = {}
+        self.key_policy = {
+            "free_model_training_disabled": True,
+            "paid_model_training_disabled": True,
+            "zdr_required": {"anthropic": True, "google": True, "openai": True, "other": True, "xai": True},
+        }
 
 
 class MockHandler(BaseHTTPRequestHandler):
@@ -57,7 +63,12 @@ class MockHandler(BaseHTTPRequestHandler):
             {"method": "GET", "path": self.path, "auth": self.headers.get("Authorization")}
         )
         if self.path == "/v1/models":
-            return self.reply({"object": "list", "data": [{"id": m} for m in self.server.models]})
+            items = [m if isinstance(m, dict) else {"id": m} for m in self.server.models]
+            return self.reply({"object": "list", "data": items})
+        if self.path == "/v1/key":
+            if not self.headers.get("Authorization"):
+                return self.reply({"error": {"message": "missing key"}}, 401)
+            return self.reply({"data": {"data_policy": self.server.key_policy}})
         self.reply({"error": {"message": "not found"}}, 404)
 
     def do_POST(self):
@@ -127,7 +138,7 @@ class AITests(unittest.TestCase):
             with self.assertRaises(ai.AIError):
                 ai.normalize_endpoint(bad)
 
-    def test_local_only_guard(self):
+    def test_remote_guard_requires_zdr_ack(self):
         config = ai.AIConfig()
         self.assertEqual(ai.endpoint_guard("http://localhost:1234/v1", config), "http://localhost:1234/v1")
         self.assertEqual(ai.endpoint_guard("http://127.0.0.1:1234/v1", config), "http://127.0.0.1:1234/v1")
@@ -138,17 +149,98 @@ class AITests(unittest.TestCase):
         def private(host, *args, **kwargs):
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.12", 1234))]
 
-        self.assertEqual(ai.endpoint_guard("http://ai.local:1234/v1", config, resolver=private), "http://ai.local:1234/v1")
-        with self.assertRaises(ai.AIError):
-            ai.endpoint_guard("http://public.example:1234/v1", config, resolver=public)
-        with self.assertRaises(ai.AIError):
-            ai.endpoint_guard("http://169.254.169.254/latest", config, resolver=public)
-        with self.assertRaises(ai.AIError):
-            ai.endpoint_guard("http://8.8.8.8/v1", config)
+        local = ai.AIConfig()
+        self.assertEqual(ai.endpoint_guard("http://ai.local:1234/v1", local, resolver=private), "http://ai.local:1234/v1")
+        # Public endpoints require the explicit ZDR acknowledgment even when remote is permitted.
+        with self.assertRaises(ai.AIError) as ctx:
+            ai.endpoint_guard("http://public.example:1234/v1", local, resolver=public)
+        self.assertIn("Zero Data Retention", ctx.exception.message)
         self.assertEqual(
-            ai.endpoint_guard("http://public.example:1234/v1", ai.AIConfig(allow_remote=True), resolver=public),
+            ai.endpoint_guard("http://public.example:1234/v1", local, zdr_ack=True, resolver=public),
             "http://public.example:1234/v1",
         )
+        # Cloud metadata is always blocked.
+        with self.assertRaises(ai.AIError) as ctx:
+            ai.endpoint_guard("http://169.254.169.254/latest", local, zdr_ack=True, resolver=public)
+        self.assertIn("metadata", ctx.exception.message)
+        # An operator can disable remote endpoints entirely.
+        locked = ai.AIConfig(allow_remote=False)
+        with self.assertRaises(ai.AIError) as ctx:
+            ai.endpoint_guard("http://public.example:1234/v1", locked, zdr_ack=True, resolver=public)
+        self.assertIn("ALLOW_REMOTE_AI=0", ctx.exception.message)
+        with mock.patch.dict("os.environ", {"ALLOW_REMOTE_AI": "0"}):
+            self.assertFalse(ai.AIConfig.from_env().allow_remote)
+        with mock.patch.dict("os.environ", {"ALLOW_REMOTE_AI": "1"}):
+            self.assertTrue(ai.AIConfig.from_env().allow_remote)
+        self.assertEqual(
+            [p["id"] for p in ai.AIConfig().public()["presets"]],
+            ["lmstudio", "unsloth", "openrouter"],
+        )
+        self.assertEqual(
+            [p["id"] for p in ai.AIConfig(allow_remote=False).public()["presets"]],
+            ["lmstudio", "unsloth"],
+        )
+
+    def test_openrouter_enforces_zdr_and_checks_key_policy(self):
+        def public(host, *args, **kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.18.2.1", 443))]
+
+        settings = {
+            "endpoint": ai.OPENROUTER_ENDPOINT,
+            "model": "vision/openrouter-test",
+            "api_key": "sk-or-test",
+            "zdr_ack": True,
+        }
+        response = {"choices": [{"message": {"content": '{"Text45":{"value":"Example Co"}}'}}]}
+        with mock.patch.object(ai, "_request_json", return_value=response) as request:
+            raw, _ = ai.analyze_page(
+                settings, 3, sample_jpeg(), 0, form.fields, form.PAGE_KEYS[3],
+                ai.AIConfig(), resolver=public,
+            )
+            self.assertEqual(raw, {"Text45": {"value": "Example Co"}})
+            url = request.call_args.args[0]
+            payload = request.call_args.args[2]
+            self.assertEqual(url, "https://openrouter.ai/api/v1/chat/completions")
+            self.assertEqual(payload["provider"], {"zdr": True, "data_collection": "deny"})
+            self.assertEqual(request.call_args.args[1], "sk-or-test")
+        # Without the ZDR acknowledgment, no request is made.
+        with mock.patch.object(ai, "_request_json") as request:
+            with self.assertRaises(ai.AIError):
+                ai.analyze_page(
+                    {**settings, "zdr_ack": False}, 3, sample_jpeg(), 0, form.fields,
+                    form.PAGE_KEYS[3], ai.AIConfig(), resolver=public,
+                )
+            request.assert_not_called()
+        # Key policy inspection reports whether every model group requires ZDR.
+        with mock.patch.object(ai, "_request_json", return_value={"data": {"data_policy": {
+            "free_model_training_disabled": True, "paid_model_training_disabled": True,
+            "zdr_required": {"anthropic": True, "google": True, "openai": True, "other": True, "xai": True},
+        }}}):
+            policy = ai.openrouter_key_policy(settings, ai.AIConfig(), resolver=public)
+            self.assertTrue(policy["verified"])
+            self.assertTrue(policy["all_groups_required"])
+            self.assertTrue(policy["training_disabled"])
+        with mock.patch.object(ai, "_request_json", return_value={"data": {"data_policy": {
+            "free_model_training_disabled": False, "paid_model_training_disabled": False,
+            "zdr_required": {"anthropic": False, "google": True, "openai": True, "other": True, "xai": True},
+        }}}):
+            policy = ai.openrouter_key_policy(settings, ai.AIConfig(), resolver=public)
+            self.assertTrue(policy["verified"])
+            self.assertFalse(policy["all_groups_required"])
+            self.assertFalse(policy["training_disabled"])
+        with mock.patch.object(ai, "_request_json"):
+            policy = ai.openrouter_key_policy({**settings, "api_key": ""}, ai.AIConfig(), resolver=public)
+            self.assertFalse(policy["verified"])
+            self.assertIn("API key", policy["error"])
+        # Model detection keeps vision-capable models when modalities are published.
+        models_payload = {"data": [
+            {"id": "vision-a", "architecture": {"input_modalities": ["text", "image"]}},
+            {"id": "text-b", "architecture": {"input_modalities": ["text"]}},
+            {"id": "plain-c"},
+        ]}
+        with mock.patch.object(ai, "_request_json", return_value=models_payload):
+            models = ai.list_models({"endpoint": "http://127.0.0.1:1234/v1"}, ai.AIConfig())
+            self.assertEqual(models, ["plain-c", "vision-a"])
 
     def test_parse_extraction(self):
         self.assertEqual(ai.parse_extraction('```json\n{"Text45":{"value":"Example"}}\n```'), {"Text45": {"value": "Example"}})
@@ -257,6 +349,11 @@ class AppTests(unittest.TestCase):
         self.mock.requests.clear()
         self.mock.extraction = {}
         self.mock.models = ["vision-test", "other-model"]
+        self.mock.key_policy = {
+            "free_model_training_disabled": True,
+            "paid_model_training_disabled": True,
+            "zdr_required": {"anthropic": True, "google": True, "openai": True, "other": True, "xai": True},
+        }
 
     def new_client(self):
         client = Client(self.port)
@@ -283,6 +380,7 @@ class AppTests(unittest.TestCase):
         self.assertIn("connect-src 'self'", csp)
         self.assertEqual(res.getheader("X-Frame-Options"), "DENY")
         self.assertIn(b"Local AI", body)
+        self.assertIn(b"Zero Data Retention", body)
         status, js, _ = Client(self.port).request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertNotIn(b"http://", js.replace(b"http://127.0.0.1", b""))
@@ -340,6 +438,50 @@ class AppTests(unittest.TestCase):
         status, _, _ = anon.json("POST", "/save", {"rev": 0, "data": {}})
         self.assertEqual(status, 403)
 
+    def test_openrouter_settings_and_models_response_include_zdr(self):
+        import server as server_module
+
+        client, _ = self.new_client()
+        endpoint = ai.OPENROUTER_ENDPOINT
+
+        def fake_guard(value, config, zdr_ack=False, resolver=None):
+            if not zdr_ack:
+                raise ai.AIError("Confirm the remote-API and Zero Data Retention (ZDR) warning.", 400)
+            return value
+
+        policy = {
+            "verified": True,
+            "error": "",
+            "zdr_required": {"anthropic": True, "google": True, "openai": True, "other": True, "xai": True},
+            "all_groups_required": True,
+            "training_disabled": True,
+        }
+        with mock.patch.object(server_module, "classify_endpoint", return_value=(endpoint, True)), \
+                mock.patch.object(server_module, "endpoint_guard", side_effect=fake_guard), \
+                mock.patch.object(server_module, "is_openrouter", return_value=True), \
+                mock.patch.object(server_module, "list_models", return_value=["vision/model"]), \
+                mock.patch.object(server_module, "openrouter_key_policy", return_value=policy):
+            status, blocked, _ = client.json(
+                "POST", "/api/ai/settings", {"endpoint": endpoint, "model": "vision/model", "api_key": "sk-or-test"}
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("Zero Data Retention", blocked["error"])
+            status, saved, _ = client.json(
+                "POST", "/api/ai/settings",
+                {"endpoint": endpoint, "model": "vision/model", "api_key": "sk-or-test", "zdr_ack": True},
+            )
+            self.assertEqual(status, 200, saved)
+            self.assertTrue(saved["settings"]["remote"])
+            self.assertTrue(saved["settings"]["zdr_ack"])
+            self.assertEqual(saved["settings"]["provider"], "openrouter")
+            self.assertNotIn("sk-or-test", json.dumps(saved))
+            status, models, _ = client.json("GET", "/api/ai/models")
+            self.assertEqual(status, 200, models)
+            self.assertEqual(models["models"], ["vision/model"])
+            self.assertEqual(models["provider"], "openrouter")
+            self.assertTrue(models["zdr"]["verified"])
+            self.assertTrue(models["zdr"]["all_groups_required"])
+
     def test_upload_ai_settings_models_extract_and_reset(self):
         client, state = self.new_client()
         jpeg = sample_jpeg()
@@ -354,21 +496,36 @@ class AppTests(unittest.TestCase):
         # Reject non-JPEG upload.
         status, _, _ = client.json("POST", "/upload?name=x.jpg", raw=b"not an image", headers={"Content-Type": "image/jpeg"})
         self.assertEqual(status, 400)
-        # AI settings: key never returned, remote blocked.
+        # AI settings: key never returned; local endpoint needs no ZDR acknowledgment.
         self.assertEqual(state["ai"]["settings"]["endpoint"], self.mock_url)
+        self.assertFalse(state["ai"]["settings"]["remote"])
         data = self.configure_ai(client, api_key="secret-test-key")
         self.assertTrue(data["settings"]["has_api_key"])
         self.assertNotIn("secret-test-key", json.dumps(data))
         raw_ai = Path(self.tmp.name, "data", "sessions", client.cookie, "ai.json").read_text()
         self.assertIn("secret-test-key", raw_ai)
+        # A public endpoint is refused without the ZDR confirmation, accepted with it.
         status, blocked, _ = client.json("POST", "/api/ai/settings", {"endpoint": "http://8.8.8.8/v1", "model": "x"})
         self.assertEqual(status, 400)
-        self.assertIn("Blocked non-local", blocked["error"])
+        self.assertIn("Zero Data Retention", blocked["error"])
         self.assertEqual(self.mock.requests, [])
+        status, remote_saved, _ = client.json(
+            "POST", "/api/ai/settings", {"endpoint": "http://8.8.8.8/v1", "model": "x", "zdr_ack": True}
+        )
+        self.assertEqual(status, 200, remote_saved)
+        self.assertTrue(remote_saved["settings"]["remote"])
+        self.assertTrue(remote_saved["settings"]["zdr_ack"])
+        self.assertEqual(remote_saved["settings"]["provider"], "remote")
+        # Restore the local endpoint before talking to the mock server again.
+        data = self.configure_ai(client, api_key=None)
+        self.assertFalse(data["settings"]["remote"])
+        self.assertTrue(data["settings"]["has_api_key"])
         # Models endpoint uses the stored key.
         status, models, _ = client.json("GET", "/api/ai/models")
         self.assertEqual(status, 200, models)
         self.assertEqual(models["models"], ["other-model", "vision-test"])
+        self.assertEqual(models["provider"], "local")
+        self.assertIsNone(models["zdr"])
         self.assertEqual(self.mock.requests[-1]["auth"], "Bearer secret-test-key")
         # Extraction: one text answer, one choice, one note-only, one invalid extra.
         self.mock.extraction = {

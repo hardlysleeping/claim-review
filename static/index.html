@@ -96,6 +96,13 @@
   <label class="field">Endpoint <small>OpenAI-compatible base URL</small>
     <input id="aiEndpoint" type="url" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:1234/v1">
   </label>
+  <div id="aiRemoteBox" class="remote-warning" hidden>
+    <strong id="aiRemoteTitle">Remote API — not recommended</strong>
+    <p>DE 1101ID photos and answers can include your SSN, driver’s license, address, and employment history. Sending them to a remote API such as OpenRouter or another cloud provider is <strong>not recommended</strong>. If you use one, only use a provider with <strong>Zero Data Retention (ZDR)</strong>.</p>
+    <p id="aiRemoteDetail"></p>
+    <p id="aiRemoteDisabled" class="bad" hidden>Remote APIs are disabled by this server operator (ALLOW_REMOTE_AI=0).</p>
+    <label class="check" id="aiZdrAckWrap"><input id="aiZdrAck" type="checkbox"> I understand and will use a provider with Zero Data Retention (ZDR).</label>
+  </div>
   <label class="field">Model <small>Vision-capable model loaded on that server</small>
     <input id="aiModel" list="aiModels" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="Detect models or type a model id">
     <datalist id="aiModels"></datalist>
@@ -108,7 +115,8 @@
   </label>
   <label class="check" id="aiClearKeyWrap" hidden><input id="aiClearKey" type="checkbox"> Remove the stored API key</label>
   <p id="aiStatus" class="hint" role="status"></p>
-  <p class="hint">Form photos and answers go from this app’s server only to the endpoint above. The local-only guard blocks public endpoints unless the server explicitly allows them.</p>
+  <p id="aiZdrStatus" class="hint" role="status"></p>
+  <p class="hint">Local AI is recommended. Form photos and answers go from this app’s server only to the endpoint above. Remote endpoints require the explicit ZDR confirmation above.</p>
   <div class="dialog-actions">
     <button id="resetWorkspace" class="danger-quiet" type="button">Clear workspace</button>
     <span class="push"></span>

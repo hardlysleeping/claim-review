@@ -439,7 +439,63 @@ async function flush() {
   if (dirty) await flush();
 }
 
-/* ---------- Local AI settings ---------- */
+/* ---------- AI settings ---------- */
+
+let aiAckOrigin = '';
+
+function isLocalEndpointValue(raw) {
+  let url;
+  try { url = new URL(raw); } catch (_) { return true; }
+  if (!['http:', 'https:'].includes(url.protocol)) return true;
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (['localhost', 'host.docker.internal', 'host-gateway', '::1'].includes(host) || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+  if (/^(fc|fd|fe80:)/.test(host)) return true;
+  return false;
+}
+
+function isOpenRouterValue(raw) {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return host === 'openrouter.ai' || host.endsWith('.openrouter.ai');
+  } catch (_) {
+    return false;
+  }
+}
+
+function endpointIsRemoteForUI(raw) {
+  const value = (raw || '').trim().replace(/\/+$/, '');
+  const saved = ((ai.settings || {}).endpoint || '').trim().replace(/\/+$/, '');
+  if (value && value === saved && ai.settings && ai.settings.saved) return !!ai.settings.remote;
+  return !!value && !isLocalEndpointValue(value);
+}
+
+function updateKeyHint() {
+  const s = ai.settings || {};
+  const remote = endpointIsRemoteForUI($('aiEndpoint').value.trim());
+  $('aiKey').placeholder = s.has_api_key ? 'Stored — type to replace' : (remote ? 'Required for remote APIs' : 'Optional');
+  $('aiKeyHint').textContent = s.has_api_key
+    ? 'A key is stored on this server. Leave blank to keep it.'
+    : (remote ? 'Required for remote APIs such as OpenRouter; stored only on this server' : 'Optional for local servers; stored only on this server');
+}
+
+function syncRemoteUI() {
+  const raw = $('aiEndpoint').value.trim();
+  const remote = endpointIsRemoteForUI(raw);
+  const c = ai.config || {};
+  $('aiRemoteBox').hidden = !remote;
+  updateKeyHint();
+  if (!remote) return;
+  const openrouter = isOpenRouterValue(raw);
+  $('aiRemoteTitle').textContent = openrouter ? 'OpenRouter — remote API (not recommended)' : 'Remote API (not recommended)';
+  $('aiRemoteDetail').textContent = openrouter
+    ? 'OpenRouter requests from this app always include provider.zdr=true and data_collection="deny". For the strictest guarantee, set ZDR only in OpenRouter Settings → Privacy or a guardrail; Safety Retention endpoints may otherwise be eligible.'
+    : 'This app cannot enforce or verify Zero Data Retention on a generic remote endpoint. Continue only if your provider guarantees ZDR.';
+  $('aiRemoteDisabled').hidden = !!c.allow_remote;
+  $('aiZdrAckWrap').hidden = !c.allow_remote;
+  $('aiZdrAck').disabled = !c.allow_remote;
+  if (!c.allow_remote) $('aiZdrAck').checked = false;
+}
 
 function updatePresetSelection() {
   const value = $('aiEndpoint').value.trim().replace(/\/+$/, '');
@@ -449,39 +505,54 @@ function updatePresetSelection() {
   });
 }
 
+function onAiEndpointChanged() {
+  const value = $('aiEndpoint').value.trim().replace(/\/+$/, '');
+  if (value !== aiAckOrigin) $('aiZdrAck').checked = false;
+  updatePresetSelection();
+  syncRemoteUI();
+  $('aiZdrStatus').textContent = '';
+  $('aiZdrStatus').className = 'hint';
+}
+
 function fillAIDialog(message = '') {
   const s = ai.settings || {}, c = ai.config || {};
   $('aiGuard').textContent = c.allow_remote
-    ? 'Remote endpoints are allowed by this server. Only use an endpoint you trust.'
-    : 'Local-only guard on: public endpoints are blocked. ' + (c.preset_host && c.preset_host !== '127.0.0.1' ? 'Inside Docker, host.docker.internal reaches a local AI server on this machine.' : '');
-  $('aiGuard').className = 'guard' + (c.allow_remote ? ' remote' : '');
-  $('aiEndpoint').value = s.endpoint || c.default_endpoint || '';
+    ? 'Local AI is recommended. Remote APIs are optional and require an explicit Zero Data Retention (ZDR) confirmation.'
+    : 'Remote APIs are disabled by the server operator. Only local or private-network endpoints are allowed.';
+  $('aiGuard').className = 'guard' + (c.allow_remote ? '' : ' remote');
+  const endpoint = s.endpoint || c.default_endpoint || '';
+  $('aiEndpoint').value = endpoint;
+  aiAckOrigin = endpoint.trim().replace(/\/+$/, '');
   $('aiModel').value = s.model || '';
   $('aiKey').value = '';
-  $('aiKey').placeholder = s.has_api_key ? 'Stored — type to replace' : 'Optional';
-  $('aiKeyHint').textContent = s.has_api_key
-    ? 'A key is stored on this server. Leave blank to keep it.'
-    : 'Optional for local servers; stored only on this server';
   $('aiClearKeyWrap').hidden = !s.has_api_key;
   $('aiClearKey').checked = false;
+  $('aiZdrAck').checked = !!(s.remote && s.zdr_ack);
   const presets = $('aiPresets');
   presets.replaceChildren();
   for (const p of c.presets || []) {
+    if (p.kind === 'remote' && !c.allow_remote) continue;
     const b = el('button', p.name);
     b.type = 'button';
     b.dataset.endpoint = p.endpoint;
+    b.dataset.kind = p.kind || 'local';
     b.onclick = () => {
       $('aiEndpoint').value = p.endpoint;
-      updatePresetSelection();
-      $('aiStatus').textContent = 'Preset filled. Press “Save & detect models”.';
+      onAiEndpointChanged();
+      $('aiStatus').textContent = p.kind === 'remote'
+        ? `${p.name} preset filled. Add an API key, tick the ZDR confirmation, then Save & detect models.`
+        : 'Preset filled. Press “Save & detect models”.';
     };
     presets.append(b);
   }
   updatePresetSelection();
+  syncRemoteUI();
   const select = $('aiModelSelect');
   select.replaceChildren(new Option('Detect models to choose…', ''));
   $('aiModels').replaceChildren();
   $('aiStatus').textContent = message;
+  $('aiZdrStatus').textContent = '';
+  $('aiZdrStatus').className = 'hint';
 }
 
 function openAIDialog(message = '') {
@@ -491,9 +562,19 @@ function openAIDialog(message = '') {
 }
 
 async function saveAISettings(closeAfter = false) {
+  const endpoint = $('aiEndpoint').value.trim();
+  const remote = endpointIsRemoteForUI(endpoint);
+  const config = ai.config || {};
+  if (remote && !config.allow_remote) {
+    throw new Error('Remote APIs are disabled by the server operator (ALLOW_REMOTE_AI=0).');
+  }
+  if (remote && !$('aiZdrAck').checked) {
+    throw new Error('Confirm the remote-API and Zero Data Retention (ZDR) warning before saving a remote endpoint.');
+  }
   const payload = {
-    endpoint: $('aiEndpoint').value.trim(),
-    model: $('aiModel').value.trim()
+    endpoint,
+    model: $('aiModel').value.trim(),
+    zdr_ack: remote ? true : false
   };
   if ($('aiKey').value.trim()) payload.api_key = $('aiKey').value.trim();
   if ($('aiClearKey').checked) payload.clear_api_key = true;
@@ -502,17 +583,20 @@ async function saveAISettings(closeAfter = false) {
   refreshAIDot();
   const s = ai.settings;
   $('aiEndpoint').value = s.endpoint;
+  aiAckOrigin = s.endpoint.trim().replace(/\/+$/, '');
+  $('aiZdrAck').checked = !!(s.remote && s.zdr_ack);
   $('aiKey').value = '';
-  $('aiKey').placeholder = s.has_api_key ? 'Stored — type to replace' : 'Optional';
-  $('aiKeyHint').textContent = s.has_api_key
-    ? 'A key is stored on this server. Leave blank to keep it.'
-    : 'Optional for local servers; stored only on this server';
   $('aiClearKeyWrap').hidden = !s.has_api_key;
   $('aiClearKey').checked = false;
   updatePresetSelection();
+  syncRemoteUI();
   if (closeAfter) {
     $('aiDialog').close();
-    toast(s.model ? 'Local AI settings saved.' : 'Endpoint saved. Add a model when you are ready.');
+    toast(s.model
+      ? (s.remote
+        ? (s.provider === 'openrouter' ? 'OpenRouter (ZDR) settings saved.' : 'Remote AI settings saved with ZDR confirmed.')
+        : 'Local AI settings saved.')
+      : 'Endpoint saved. Add a model when you are ready.');
   }
   return ai;
 }
@@ -529,9 +613,30 @@ async function detectModels() {
   if (models.length) {
     if (!currentModel) $('aiModel').value = models[0];
     select.value = models.includes($('aiModel').value.trim()) ? $('aiModel').value.trim() : '';
-    return models;
   }
-  return models;
+  return data;
+}
+
+function updateZdrStatus(info) {
+  const node = $('aiZdrStatus');
+  node.className = 'hint';
+  node.textContent = '';
+  if (info.zdr) {
+    const z = info.zdr;
+    if (z.verified && z.all_groups_required) {
+      node.textContent = 'OpenRouter ZDR: requests send provider.zdr=true; this key policy requires ZDR for all model groups' + (z.training_disabled ? ' and training is disabled.' : '.');
+      node.classList.add('zdr-ok');
+    } else if (z.verified) {
+      node.textContent = 'OpenRouter ZDR: requests send provider.zdr=true, but this key does not require ZDR for every model group. Set ZDR only in OpenRouter Privacy or a guardrail for the strictest rule.';
+      node.classList.add('zdr-warn');
+    } else {
+      node.textContent = 'OpenRouter ZDR: requests send provider.zdr=true. Key policy check unavailable' + (z.error ? ` (${z.error})` : '') + '. Set ZDR only in OpenRouter Privacy or a guardrail for the strictest rule.';
+      node.classList.add('zdr-warn');
+    }
+  } else if (info.provider === 'remote') {
+    node.textContent = 'Generic remote endpoint: this app cannot verify Zero Data Retention. Confirm your provider guarantees ZDR.';
+    node.classList.add('zdr-warn');
+  }
 }
 
 /* ---------- AI transcription ---------- */
@@ -565,7 +670,10 @@ function openTranscribe() {
 
 function fillTranscribe() {
   const s = ai.settings;
-  $('trIntro').textContent = `Each checked photo is sent to ${s.model} at ${s.endpoint}. Filled answers are imported into “Last year” only; “This year” is never changed.`;
+  const remoteNote = s.remote
+    ? (s.provider === 'openrouter' ? 'Remote API — OpenRouter request-level ZDR is enforced. ' : 'Remote API — confirm your provider guarantees ZDR. ')
+    : '';
+  $('trIntro').textContent = remoteNote + `Each checked photo is sent to ${s.model} at ${s.endpoint}. Filled answers are imported into “Last year” only; “This year” is never changed.`;
   const hasPhotos = photos.length > 0;
   $('trEmpty').hidden = hasPhotos;
   $('trList').hidden = !hasPhotos;
@@ -735,7 +843,7 @@ $('pdf').onerror = () => toast('Page could not be rendered. Reload the site.');
 
 $('aiBtn').onclick = () => openAIDialog();
 $('aiClose').onclick = $('aiCancel').onclick = () => $('aiDialog').close();
-$('aiEndpoint').oninput = () => { updatePresetSelection(); };
+$('aiEndpoint').oninput = () => { onAiEndpointChanged(); };
 $('aiModelSelect').onchange = e => { if (e.target.value) $('aiModel').value = e.target.value; };
 $('aiSave').onclick = async () => {
   try {
@@ -750,7 +858,10 @@ $('aiDetect').onclick = async () => {
     $('aiStatus').textContent = 'Saving endpoint…';
     await saveAISettings(false);
     $('aiStatus').textContent = 'Checking for models…';
-    const models = await detectModels();
+    $('aiZdrStatus').textContent = '';
+    $('aiZdrStatus').className = 'hint';
+    const data = await detectModels();
+    const models = data.models || [];
     if (models.length) {
       if (!ai.settings.model && $('aiModel').value.trim()) {
         await saveAISettings(false);
@@ -758,8 +869,9 @@ $('aiDetect').onclick = async () => {
       const chosen = $('aiModel').value.trim();
       $('aiStatus').textContent = `Found ${models.length} model${models.length === 1 ? '' : 's'}.` + (chosen ? ` Using ${chosen}. Press Save if you change the model.` : '');
     } else {
-      $('aiStatus').textContent = 'Connected, but the server listed no models. Load a vision model, then detect again.';
+      $('aiStatus').textContent = 'Connected, but the server listed no vision models. Load one, then detect again.';
     }
+    updateZdrStatus(data);
   } catch (e) {
     $('aiStatus').textContent = e.message;
   }
